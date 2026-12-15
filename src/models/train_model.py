@@ -7,11 +7,13 @@ In production, this would be replaced with more sophisticated ML models.
 
 import hashlib
 import logging
+import os
 import polars as pl
 import pandas as pd
 import numpy as np
 from pathlib import Path
 from datetime import datetime
+from sklearn.dummy import DummyClassifier
 from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
@@ -198,6 +200,9 @@ class NBAModelTrainer:
 
         self.model = best_pipeline
         self.model.fit(X_train, y_train)
+        self._validate_estimator(self.model)
+        # Keep a few rows to prove the saved artifact reloads and predicts identically.
+        self._verification_rows = X_train.head(5).copy()
 
         train_score = self.model.score(X_train, y_train)
         test_score = self.model.score(X_test, y_test)
@@ -228,6 +233,43 @@ class NBAModelTrainer:
         return metrics
 
     @staticmethod
+    def _validate_estimator(model) -> None:
+        """Raise ValueError unless ``model`` is a fitted, real binary classifier."""
+        if model is None or not (hasattr(model, 'predict_proba') and hasattr(model, 'predict')):
+            raise ValueError(
+                f"Trained model must be an estimator with predict and predict_proba, got {type(model).__name__}"
+            )
+
+        final_step = model.steps[-1][1] if hasattr(model, 'steps') else model
+        if isinstance(final_step, DummyClassifier):
+            raise ValueError("Refusing to use a DummyClassifier as the trained model")
+
+        classes = getattr(model, 'classes_', None)
+        if classes is None:
+            raise ValueError("Trained model is not fitted (no classes_)")
+        try:
+            labels = [int(label) for label in classes]
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Trained model classes must be 0/1, got {list(classes)}") from exc
+        if labels != [0, 1]:
+            raise ValueError(f"Trained model classes must be [0, 1], got {list(classes)}")
+
+    def _verify_saved_artifact(self, path: Path, expected_sha256: str) -> None:
+        """Reload a written artifact and confirm checksum and predictions match the in-memory model."""
+        if self._file_sha256(path) != expected_sha256:
+            raise ValueError(f"Checksum mismatch after saving {path}")
+
+        loaded_model = joblib.load(path)
+        self._validate_estimator(loaded_model)
+
+        verification_rows = getattr(self, '_verification_rows', None)
+        if verification_rows is not None and len(verification_rows) > 0:
+            expected = self.model.predict_proba(verification_rows)
+            actual = loaded_model.predict_proba(verification_rows)
+            if expected.shape != actual.shape or not np.allclose(expected, actual):
+                raise ValueError(f"Reloaded model predictions differ from the trained model: {path}")
+
+    @staticmethod
     def _file_sha256(path: Path) -> str:
         """Compute a SHA256 checksum for a file."""
         digest = hashlib.sha256()
@@ -244,10 +286,18 @@ class NBAModelTrainer:
         model_dir = getattr(self, 'model_dir', project_root / 'models')
         feature_columns = getattr(self, 'feature_columns', []) or []
 
-        # Save model
+        # Never persist a placeholder or unfitted model.
+        self._validate_estimator(self.model)
+
+        # Save model and prove it reloads before writing any metadata
         model_file = model_dir / f"nba_model_{timestamp}.joblib"
         joblib.dump(self.model, model_file)
         model_sha256 = self._file_sha256(model_file)
+        try:
+            self._verify_saved_artifact(model_file, model_sha256)
+        except Exception:
+            model_file.unlink(missing_ok=True)
+            raise
 
         # Save metadata
         model_type = self.model.__class__.__name__ if self.model is not None else 'unknown'
@@ -255,6 +305,7 @@ class NBAModelTrainer:
             'created_at': datetime.now().isoformat(),
             'model_file': str(model_file.name),
             'model_type': model_type,
+            'model_name': (metrics or {}).get('model_type', model_type),
             'model_sha256': model_sha256,
             'feature_columns': feature_columns,
             'metrics': metrics,
@@ -269,11 +320,21 @@ class NBAModelTrainer:
         latest_model = model_dir / "nba_model_latest.joblib"
         latest_metadata = model_dir / "nba_model_latest_metadata.yml"
 
-        joblib.dump(self.model, latest_model)
+        # Write "latest" to a temporary file and only replace the real one once verified.
+        staged_latest = model_dir / "nba_model_latest.joblib.tmp"
+        joblib.dump(self.model, staged_latest)
+        latest_sha256 = self._file_sha256(staged_latest)
+        try:
+            self._verify_saved_artifact(staged_latest, latest_sha256)
+        except Exception:
+            staged_latest.unlink(missing_ok=True)
+            raise
+        os.replace(staged_latest, latest_model)
+
         latest_metadata_payload = dict(metadata)
         latest_metadata_payload['model_file'] = str(latest_model.name)
         latest_metadata_payload['model_type'] = model_type
-        latest_metadata_payload['model_sha256'] = self._file_sha256(latest_model)
+        latest_metadata_payload['model_sha256'] = latest_sha256
         with open(latest_metadata, 'w', encoding='utf-8') as f:
             yaml.dump(latest_metadata_payload, f, default_flow_style=False)
 
