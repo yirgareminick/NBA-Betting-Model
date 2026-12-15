@@ -17,8 +17,9 @@ from sklearn.dummy import DummyClassifier
 from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import train_test_split, cross_val_score, TimeSeriesSplit
-from sklearn.metrics import accuracy_score
+from sklearn.calibration import calibration_curve
+from sklearn.model_selection import train_test_split, cross_val_score, cross_validate, TimeSeriesSplit
+from sklearn.metrics import accuracy_score, brier_score_loss, log_loss
 from sklearn.pipeline import Pipeline
 import joblib
 import yaml
@@ -187,9 +188,10 @@ class NBAModelTrainer:
         for name, model in candidate_models.items():
             pipeline = build_pipeline(model)
             cv = self._chronological_cv_splits(train_dates) if temporal else 3
-            cv_scores = cross_val_score(pipeline, X_train, y_train, cv=cv)
+            # Select on probability quality (log loss), not on accuracy.
+            cv_scores = cross_val_score(pipeline, X_train, y_train, cv=cv, scoring='neg_log_loss')
             mean_score = float(cv_scores.mean())
-            logger.info("📊 %s CV accuracy: %.4f", name, mean_score)
+            logger.info("📊 %s CV log loss: %.4f", name, -mean_score)
             if mean_score > best_cv_mean:
                 best_cv_mean = mean_score
                 best_name = name
@@ -208,18 +210,31 @@ class NBAModelTrainer:
         test_score = self.model.score(X_test, y_test)
 
         cv = self._chronological_cv_splits(train_dates) if temporal else 3
-        cv_scores = cross_val_score(self.model, X_train, y_train, cv=cv)
+        cv_results = cross_validate(
+            self.model, X_train, y_train, cv=cv,
+            scoring={'accuracy': 'accuracy', 'neg_log_loss': 'neg_log_loss'},
+        )
+        cv_accuracy = cv_results['test_accuracy']
+        cv_log_loss = -cv_results['test_neg_log_loss']
 
         metrics = {
             'train_accuracy': float(train_score),
             'test_accuracy': float(test_score),
-            'cv_mean': float(cv_scores.mean()),
-            'cv_std': float(cv_scores.std()),
+            'cv_mean': float(cv_accuracy.mean()),
+            'cv_std': float(cv_accuracy.std()),
+            'cv_log_loss_mean': float(cv_log_loss.mean()),
+            'cv_log_loss_std': float(cv_log_loss.std()),
             'model_type': best_name,
             'n_features': len(self.feature_columns),
             'n_train_samples': len(X_train),
             'n_test_samples': len(X_test),
+            'train_end_date': str(train_dates.max().date()) if temporal else None,
+            'test_start_date': str(test_dates.min().date()) if temporal else None,
+            'test_end_date': str(test_dates.max().date()) if temporal else None,
         }
+        metrics.update(self._probability_metrics(
+            y_train, y_test, self.model.predict_proba(X_test)[:, 1]
+        ))
 
         model_step = self.model.named_steps['model'] if hasattr(self.model, 'named_steps') else self.model
         if hasattr(model_step, 'feature_importances_'):
@@ -229,8 +244,49 @@ class NBAModelTrainer:
             ))
 
         logger.info("✓ Selected model: %s with test accuracy %.3f", best_name, test_score)
+        logger.info(
+            "📈 Test Brier %.4f (baseline %.4f), log loss %.4f (baseline %.4f), gate %s",
+            metrics['test_brier'], metrics['baseline_brier'],
+            metrics['test_log_loss'], metrics['baseline_log_loss'],
+            'passed' if metrics['passes_probability_gate'] else 'failed',
+        )
 
         return metrics
+
+    @staticmethod
+    def _probability_metrics(y_train: pd.Series, y_test: pd.Series, test_probs: np.ndarray,
+                             n_bins: int = 10) -> dict:
+        """Brier score, log loss, base-rate baselines and calibration bins for the held-out test set."""
+        y_true = np.asarray(y_test, dtype=int)
+        probs = np.clip(np.asarray(test_probs, dtype=float), 0.0, 1.0)
+        base_rate = float(np.mean(np.asarray(y_train, dtype=int)))
+        baseline_probs = np.full(len(y_true), base_rate)
+
+        test_brier = float(brier_score_loss(y_true, probs))
+        test_log_loss = float(log_loss(y_true, probs, labels=[0, 1]))
+        baseline_brier = float(brier_score_loss(y_true, baseline_probs))
+        baseline_log_loss = float(log_loss(y_true, baseline_probs, labels=[0, 1]))
+
+        observed_rate, mean_predicted = calibration_curve(y_true, probs, n_bins=n_bins, strategy='uniform')
+        # calibration_curve drops empty bins; count the non-empty ones with the same binning.
+        bin_ids = np.searchsorted(np.linspace(0.0, 1.0, n_bins + 1)[1:-1], probs)
+        bin_counts = np.bincount(bin_ids, minlength=n_bins)
+
+        return {
+            'test_brier': test_brier,
+            'test_log_loss': test_log_loss,
+            'baseline_brier': baseline_brier,
+            'baseline_log_loss': baseline_log_loss,
+            'train_base_rate': base_rate,
+            'passes_probability_gate': bool(
+                test_brier < baseline_brier and test_log_loss < baseline_log_loss
+            ),
+            'calibration': {
+                'mean_predicted': [float(x) for x in mean_predicted],
+                'observed_rate': [float(x) for x in observed_rate],
+                'count': [int(x) for x in bin_counts[bin_counts > 0]],
+            },
+        }
 
     @staticmethod
     def _validate_estimator(model) -> None:

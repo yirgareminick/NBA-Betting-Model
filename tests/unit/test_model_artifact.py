@@ -177,3 +177,86 @@ def test_save_model_refuses_artifact_that_reloads_differently(tmp_path):
 
     assert not (tmp_path / "nba_model_latest.joblib").exists()
     assert not list(tmp_path.glob("*.joblib"))
+
+
+# --- Probability quality (Brier score, log loss, calibration) ---
+
+PROBABILITY_KEYS = [
+    'test_brier', 'test_log_loss', 'baseline_brier', 'baseline_log_loss',
+    'cv_log_loss_mean', 'cv_log_loss_std', 'test_accuracy',
+]
+
+
+def _saved_metrics(model_dir: Path) -> dict:
+    """Read metrics back from the saved YAML, proving they serialize cleanly."""
+    import yaml
+
+    with open(model_dir / "nba_model_latest_metadata.yml", encoding='utf-8') as metadata_file:
+        return yaml.safe_load(metadata_file)['metrics']
+
+
+def test_probability_metrics_are_recorded_and_finite(trained_model_dir):
+    metrics = _saved_metrics(trained_model_dir)
+
+    for key in PROBABILITY_KEYS:
+        assert key in metrics, key
+        assert np.isfinite(metrics[key]), key
+    assert 0.0 <= metrics['test_brier'] <= 1.0
+    assert 0.0 <= metrics['baseline_brier'] <= 1.0
+    assert metrics['test_log_loss'] > 0
+    assert isinstance(metrics['passes_probability_gate'], bool)
+
+
+def test_calibration_bins_are_consistent(trained_model_dir):
+    metrics = _saved_metrics(trained_model_dir)
+    calibration = metrics['calibration']
+
+    lengths = {len(calibration[key]) for key in ('mean_predicted', 'observed_rate', 'count')}
+    assert len(lengths) == 1 and lengths.pop() > 0
+    assert sum(calibration['count']) == metrics['n_test_samples']
+    assert all(0.0 <= value <= 1.0 for value in calibration['mean_predicted'] + calibration['observed_rate'])
+
+
+def test_test_window_is_after_training_window(trained_model_dir):
+    metrics = _saved_metrics(trained_model_dir)
+
+    assert metrics['train_end_date'] < metrics['test_start_date'] <= metrics['test_end_date']
+
+
+def test_probability_gate_passes_with_real_signal(trained_model_dir):
+    metrics = _saved_metrics(trained_model_dir)
+
+    assert metrics['passes_probability_gate'] is True
+    assert metrics['test_brier'] < metrics['baseline_brier']
+    assert metrics['test_log_loss'] < metrics['baseline_log_loss']
+
+
+def _gate(test_probs, y_test, y_train=(0, 1) * 50):
+    return NBAModelTrainer._probability_metrics(
+        pd.Series(y_train), pd.Series(y_test), np.asarray(test_probs, dtype=float)
+    )
+
+
+def test_probability_gate_fails_when_only_matching_baseline():
+    y_test = [0, 1] * 40
+    metrics = _gate([0.5] * len(y_test), y_test)
+
+    assert metrics['test_brier'] == pytest.approx(metrics['baseline_brier'])
+    assert metrics['passes_probability_gate'] is False
+
+
+def test_probability_gate_fails_for_uninformative_probabilities():
+    rng = np.random.default_rng(0)
+    y_test = rng.integers(0, 2, 400)
+    metrics = _gate(rng.random(400), y_test)
+
+    assert metrics['test_brier'] > metrics['baseline_brier']
+    assert metrics['passes_probability_gate'] is False
+
+
+def test_probability_gate_passes_for_informative_probabilities():
+    y_test = [0, 1] * 40
+    metrics = _gate([0.3, 0.7] * 40, y_test)
+
+    assert metrics['passes_probability_gate'] is True
+    assert metrics['calibration']['count'] == [40, 40]
