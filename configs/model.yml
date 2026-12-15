@@ -46,6 +46,7 @@ betting:
 thresholds:
   min_accuracy: 0.55          # Minimum model accuracy to use predictions
   retrain_threshold: 0.05     # Accuracy drop that triggers retraining
+  require_probability_gate: true  # Block bets unless test Brier and log loss beat the base rate
 
 # Scheduling settings
 schedule:
