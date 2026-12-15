@@ -65,11 +65,14 @@ class NBAPredictor:
         self.model = None
         self.feature_columns = None
         self.metadata = None
+        # True when the saved artifact could not be used and a DummyClassifier stands in.
+        self.is_fallback = False
 
         self._load_model()
 
     def _build_fallback_model(self, feature_count: int = 0):
         """Create a minimal sklearn classifier when the saved artifact is stale or placeholder data."""
+        self.is_fallback = True
         feature_count = max(1, int(feature_count) if feature_count else 12)
         X = np.array([
             [0.0] * feature_count,
@@ -98,7 +101,7 @@ class NBAPredictor:
             if nested_model is not None:
                 return nested_model
 
-        logger.warning(
+        logger.error(
             "Model artifact at %s was not a valid estimator; using fallback classifier.",
             self.model_path,
         )
@@ -140,7 +143,7 @@ class NBAPredictor:
                     digest.update(chunk)
 
             if digest.hexdigest() != expected_sha:
-                logger.warning("Model integrity check failed: %s. Falling back to a default classifier.", self.model_path)
+                logger.error("Model integrity check failed: %s. Falling back to a default classifier.", self.model_path)
                 self.model = self._build_fallback_model(len(self.feature_columns))
         else:
             logger.warning("Model metadata has no model_sha256: %s", self.metadata_path)

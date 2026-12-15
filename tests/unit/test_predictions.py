@@ -298,8 +298,11 @@ class TestFeatureEngineerScoreParsing(unittest.TestCase):
 
     def test_save_model_writes_matching_sha256(self):
         """Saved metadata should include a checksum for the model file it points to."""
+        from sklearn.linear_model import LogisticRegression
+
         trainer = NBAModelTrainer.__new__(NBAModelTrainer)
-        trainer.model = {"kind": "dummy-model"}
+        X = pd.DataFrame({'is_home': [0, 1, 0, 1], 'avg_pts_last_10': [100.0, 112.0, 104.0, 118.0]})
+        trainer.model = LogisticRegression().fit(X, [0, 1, 0, 1])
         trainer.feature_columns = ['is_home', 'avg_pts_last_10']
         with tempfile.TemporaryDirectory() as temporary_dir:
             trainer.model_dir = Path(temporary_dir)
