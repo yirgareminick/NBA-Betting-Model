@@ -421,6 +421,10 @@ class NBAPredictor:
                 'home_odds': game.get('home_odds', None),
                 'away_odds': game.get('away_odds', None)
             }
+            # Carry the odds quote time and source through so stale odds can be rejected.
+            for odds_column in ('odds_timestamp', 'odds_bookmaker'):
+                if odds_column in games_df.columns:
+                    result[odds_column] = game.get(odds_column)
             results.append(result)
 
         predictions_df = pd.DataFrame(results)
