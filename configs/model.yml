@@ -44,6 +44,11 @@ betting:
   max_daily_stake: 0.25       # Maximum total stake per day as fraction of bankroll (25%)
   max_odds_age_minutes: 30    # Odds older than this, or without a timestamp, are never bet
   
+# Live odds (The Odds API). The key comes from ODDS_API_KEY in the environment or .env.
+odds:
+  regions: "us"
+  bookmakers: ["draftkings", "fanduel"]   # Preference order; one book's price is used per game
+
 # Performance thresholds
 thresholds:
   min_accuracy: 0.55          # Minimum model accuracy to use predictions

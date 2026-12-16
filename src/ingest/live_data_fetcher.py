@@ -91,12 +91,33 @@ class LiveNBADataFetcher:
             logger.exception("Error in fallback fetch")
             return pd.DataFrame()
 
-    def add_current_odds(self, games_df: pd.DataFrame) -> pd.DataFrame:
-        """Add deterministic simulated betting odds to games."""
-        games_with_odds = games_df.copy()
+    def add_current_odds(self, games_df: pd.DataFrame, odds_df: pd.DataFrame = None) -> pd.DataFrame:
+        """Add moneyline odds to games.
 
-        if games_with_odds.empty:
-            return games_with_odds
+        With ``ODDS_API_KEY`` set, odds come from The Odds API with the bookmaker's
+        quote time in ``odds_timestamp``. Without a key, deterministic simulated
+        odds are added with no timestamp, so they are never bet.
+        """
+        if games_df.empty:
+            return games_df.copy()
+
+        try:
+            from .realtime_odds_integration import RealTimeOddsIntegrator, attach_odds_to_games
+        except ImportError:  # run as a standalone script
+            from realtime_odds_integration import RealTimeOddsIntegrator, attach_odds_to_games
+
+        if odds_df is None:
+            integrator = RealTimeOddsIntegrator()
+            if not integrator.odds_api_key:
+                logger.warning("ODDS_API_KEY not set: using simulated odds, which are never bet")
+                return self._add_simulated_odds(games_df)
+            odds_df = integrator.get_current_nba_odds()
+
+        return attach_odds_to_games(games_df, odds_df)
+
+    def _add_simulated_odds(self, games_df: pd.DataFrame) -> pd.DataFrame:
+        """Add deterministic simulated odds (no timestamp) for development."""
+        games_with_odds = games_df.copy()
 
         base_odds = np.linspace(1.8, 2.2, num=len(games_with_odds))
         games_with_odds['home_odds'] = base_odds - 0.1  # Home advantage
