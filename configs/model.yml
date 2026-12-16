@@ -41,6 +41,8 @@ betting:
   kelly_fraction: 0.5          # Fractional Kelly (50% of full Kelly)
   min_edge: 0.02              # Minimum edge required to place bet (2%)
   max_bet_size: 0.1           # Maximum bet size as fraction of bankroll (10%)
+  max_daily_stake: 0.25       # Maximum total stake per day as fraction of bankroll (25%)
+  max_odds_age_minutes: 30    # Odds older than this, or without a timestamp, are never bet
   
 # Performance thresholds
 thresholds:

@@ -53,7 +53,9 @@ class TestIntegrationPipeline(unittest.TestCase):
             'best_bet_team': ['LAL', 'GSW', 'MIA'],
             'best_bet_edge': [0.094, 0.095, 0.009],
             'best_bet_prob': [0.65, 0.55, 0.55],
-            'best_bet_odds': [1.8, 2.2, 1.85]
+            'best_bet_odds': [1.8, 2.2, 1.85],
+            # Odds captured just now, so the stale-odds guardrail treats them as current.
+            'odds_timestamp': [pd.Timestamp.now(tz='UTC')] * 3,
         })
     
     def tearDown(self):
