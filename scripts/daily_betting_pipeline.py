@@ -32,6 +32,7 @@ from scripts.automation_base import AutomationBase
 from predict.daily_report import generate_daily_report
 from predict.predict_games import predict_daily_games
 from stake.kelly_criterion import calculate_daily_bets
+from tracking.bet_log import record_recommendations
 
 setup_basic_logging()
 logger = logging.getLogger(__name__)
@@ -135,6 +136,24 @@ class DailyBettingPipeline(AutomationBase):
             self.log_message(f"Betting failed: {e}", "ERROR")
             return {'betting_recommendations': None, 'error': str(e)}
     
+    def _load_model_metadata(self) -> dict:
+        """Metadata of the model used for today's predictions (identifies the model version)."""
+        metadata_file = self.project_root / "models" / "nba_model_latest_metadata.yml"
+        if not metadata_file.exists():
+            return {}
+        with open(metadata_file, 'r', encoding='utf-8') as f:
+            return yaml.safe_load(f) or {}
+
+    def record_bets(self, betting_recommendations) -> dict:
+        """Persist recommended bets so they can be settled and evaluated later."""
+        try:
+            logged = record_recommendations(betting_recommendations, self._load_model_metadata())
+            self.log_message(f"Bet log: {logged} new bet(s) recorded")
+            return {'bets_logged': logged}
+        except Exception as e:
+            self.log_message(f"Bet logging failed: {e}", "ERROR")
+            return {'bets_logged': 0, 'bet_logging_error': str(e)}
+
     def generate_comprehensive_report(self, target_date: date, bankroll: float) -> dict:
         """Generate comprehensive daily report."""
         try:
@@ -201,6 +220,10 @@ class DailyBettingPipeline(AutomationBase):
                 prediction_results['predictions'], bankroll
             )
             pipeline_results.update(betting_results)
+
+            # Step 3b: Record recommendations for later settlement and ROI/CLV tracking
+            if not dry_run and betting_results.get('betting_recommendations') is not None:
+                pipeline_results.update(self.record_bets(betting_results['betting_recommendations']))
             
             # Step 4: Generate comprehensive report
             if not dry_run:
