@@ -78,22 +78,28 @@ class DailyBettingPipeline(AutomationBase):
             self.log_message(f"Model check failed: {e}", "ERROR")
             return {'needs_retraining': False, 'error': str(e)}
     
-    def retrain_model_if_needed(self, force_retrain: bool = False) -> bool:
-        """Retrain model if performance has degraded."""
+    def retrain_model_if_needed(self, force_retrain: bool = False) -> dict:
+        """Retrain the model when forced or when none exists.
+
+        Returns ``retrained`` (bool), ``required`` (True when there was no model, so
+        predictions cannot run without one) and ``error`` (None unless training failed).
+        """
         performance_check = self.check_model_performance()
-        
-        if force_retrain or performance_check.get('needs_retraining', False):
-            try:
-                from models.train_model import train_model
-                metrics = train_model()
-                # Log a sensible metric if available
-                acc = metrics.get('test_accuracy') if isinstance(metrics, dict) else None
-                self.log_message(f"Model retrained: test_accuracy={acc}" if acc is not None else "Model retrained")
-                return True
-            except Exception as e:
-                self.log_message(f"Retrain failed: {e}", "ERROR")
-                return False
-        return False
+        required = performance_check.get('reason') == 'no_model'
+
+        if not (force_retrain or performance_check.get('needs_retraining', False)):
+            return {'retrained': False, 'required': False, 'error': None}
+
+        try:
+            from models.train_model import train_model
+            metrics = train_model()
+            # Log a sensible metric if available
+            acc = metrics.get('test_accuracy') if isinstance(metrics, dict) else None
+            self.log_message(f"Model retrained: test_accuracy={acc}" if acc is not None else "Model retrained")
+            return {'retrained': True, 'required': required, 'error': None}
+        except Exception as e:
+            self.log_message(f"Retrain failed: {e}", "ERROR")
+            return {'retrained': False, 'required': required, 'error': str(e)}
     
     def generate_predictions(self, target_date: date) -> dict:
         """Generate daily predictions."""
@@ -184,10 +190,38 @@ class DailyBettingPipeline(AutomationBase):
         expected_value = report_data.get('expected_value', 0)
         self.log_message(f"Daily summary: {recommended_bets} bets, ${expected_value:.2f} EV")
     
+    def _record_failure(self, pipeline_results: dict, step: str, error) -> None:
+        """Record a failed step so it is never mistaken for a quiet, successful run."""
+        pipeline_results.setdefault('failed_steps', []).append({'step': step, 'error': str(error)})
+        self.log_message(f"Step '{step}' failed: {error}", "ERROR")
+
+    def _finish(self, pipeline_results: dict, status: str) -> dict:
+        pipeline_results['status'] = status
+        pipeline_results['completed_at'] = datetime.now().isoformat()
+        return pipeline_results
+
+    def _fail(self, pipeline_results: dict, step: str, error) -> dict:
+        """Stop the run: a required step failed, so there are no trustworthy recommendations."""
+        self._record_failure(pipeline_results, step, error)
+        pipeline_results['failed_step'] = step
+        return self._finish(pipeline_results, 'failed')
+
     def run_daily_pipeline(self, target_date: date = None, bankroll: float = 10000, 
                           retrain: bool = False, dry_run: bool = False, 
                           notify: bool = False) -> dict:
-        """Run the complete daily betting pipeline."""
+        """Run the complete daily betting pipeline.
+
+        Final ``status`` is one of:
+
+        - ``completed_successfully``: every step ran.
+        - ``completed_no_games``: predictions ran and there were no games.
+        - ``completed_with_errors``: recommendations were produced, but a later
+          step (bet logging, report, tracking, notifications, optional retrain) failed.
+        - ``failed``: a step that recommendations depend on failed (``failed_step``
+          names it); there are no recommendations to act on.
+
+        ``failed_steps`` lists every failed step with its error.
+        """
         if target_date is None:
             target_date = date.today()
         
@@ -197,63 +231,89 @@ class DailyBettingPipeline(AutomationBase):
             'date': target_date.isoformat(),
             'bankroll': bankroll,
             'dry_run': dry_run,
-            'started_at': datetime.now().isoformat()
+            'started_at': datetime.now().isoformat(),
+            'failed_steps': [],
         }
         
+        step = 'setup'
         try:
             # Step 1: Check model performance and retrain if needed
             if retrain or not dry_run:
-                retrained = self.retrain_model_if_needed(retrain)
-                pipeline_results['model_retrained'] = retrained
+                step = 'retrain'
+                retrain_result = self.retrain_model_if_needed(retrain)
+                pipeline_results['model_retrained'] = retrain_result['retrained']
+                if retrain_result['error']:
+                    if retrain_result['required']:
+                        return self._fail(pipeline_results, step, retrain_result['error'])
+                    self._record_failure(pipeline_results, step, retrain_result['error'])
             
-            # Step 2: Generate predictions
+            # Step 2: Generate predictions. An error here is a failure, never "no games".
+            step = 'predictions'
             prediction_results = self.generate_predictions(target_date)
             pipeline_results.update(prediction_results)
+            if prediction_results.get('error') or prediction_results.get('predictions') is None:
+                return self._fail(pipeline_results, step, prediction_results.get('error', 'no predictions returned'))
             
             if prediction_results['games_found'] == 0:
                 self.log_message("No games today")
-                pipeline_results['status'] = 'completed_no_games'
-                return pipeline_results
+                status = 'completed_with_errors' if pipeline_results['failed_steps'] else 'completed_no_games'
+                return self._finish(pipeline_results, status)
             
             # Step 3: Calculate betting strategy
+            step = 'betting'
             betting_results = self.calculate_betting_strategy(
                 prediction_results['predictions'], bankroll
             )
             pipeline_results.update(betting_results)
+            if betting_results.get('error') or betting_results.get('betting_recommendations') is None:
+                return self._fail(pipeline_results, step, betting_results.get('error', 'no betting recommendations returned'))
 
-            # Step 3b: Record recommendations for later settlement and ROI/CLV tracking
-            if not dry_run and betting_results.get('betting_recommendations') is not None:
-                pipeline_results.update(self.record_bets(betting_results['betting_recommendations']))
-            
-            # Step 4: Generate comprehensive report
             if not dry_run:
+                # Step 3b: Record recommendations for later settlement and ROI/CLV tracking
+                step = 'bet_logging'
+                logging_result = self.record_bets(betting_results['betting_recommendations'])
+                pipeline_results.update(logging_result)
+                if logging_result.get('bet_logging_error'):
+                    self._record_failure(pipeline_results, step, logging_result['bet_logging_error'])
+
+                # Step 4: Generate comprehensive report
+                step = 'report'
                 report = self.generate_comprehensive_report(target_date, bankroll)
                 pipeline_results['report'] = report
+                if isinstance(report, dict) and report.get('error'):
+                    self._record_failure(pipeline_results, step, report['error'])
                 
                 # Step 5: Track performance
-                if 'betting_recommendations' in betting_results:
-                    performance = self.track_performance(
-                        prediction_results['predictions'],
-                        betting_results['betting_recommendations']
-                    )
-                    pipeline_results['performance_tracking'] = performance
+                step = 'performance_tracking'
+                performance = self.track_performance(
+                    prediction_results['predictions'],
+                    betting_results['betting_recommendations']
+                )
+                pipeline_results['performance_tracking'] = performance
+                if isinstance(performance, dict) and performance.get('error'):
+                    self._record_failure(pipeline_results, step, performance['error'])
                 
                 # Step 6: Send notifications
                 if notify:
-                    notify_config = self.config.get('notifications', {})
-                    self.send_notifications(report, notify_config)
+                    step = 'notifications'
+                    try:
+                        notify_config = self.config.get('notifications', {})
+                        self.send_notifications(report if isinstance(report, dict) else {}, notify_config)
+                    except Exception as e:
+                        self._record_failure(pipeline_results, step, e)
             
-            pipeline_results['status'] = 'completed_successfully'
-            pipeline_results['completed_at'] = datetime.now().isoformat()
+            status = 'completed_with_errors' if pipeline_results['failed_steps'] else 'completed_successfully'
+            self._finish(pipeline_results, status)
             
-            self.log_message(f"✅ Done: {pipeline_results.get('recommended_bets', 0)} bets, ${pipeline_results.get('expected_value', 0):.2f} EV")
+            self.log_message(
+                f"{'✅' if status == 'completed_successfully' else '⚠️'} {status}: "
+                f"{pipeline_results.get('recommended_bets', 0)} bets, ${pipeline_results.get('expected_value', 0):.2f} EV"
+            )
             
         except Exception as e:
-            self.log_message(f"Pipeline failed: {e}", "ERROR")
-            pipeline_results['status'] = 'failed'
-            pipeline_results['error'] = str(e)
-            
             import traceback
+            self._fail(pipeline_results, step, e)
+            pipeline_results['error'] = str(e)
             self.log_message(f"Traceback: {traceback.format_exc()}", "ERROR")
         
         return pipeline_results
@@ -322,6 +382,10 @@ def main():
             
             if results.get('model_retrained'):
                 logger.info("🔄 Model was retrained")
+
+        # Failed steps are always reported, even with --quiet.
+        for failure in results.get('failed_steps', []):
+            logger.error(f"❌ Failed step: {failure['step']}: {failure['error']}")
         
         # Exit with appropriate code
         sys.exit(0 if results['status'] in ['completed_successfully', 'completed_no_games'] else 1)
