@@ -248,17 +248,20 @@ class FeatureEngineer:
               .rolling_mean(lookback).over("team_name").alias(f"away_win_pct_last_{lookback}"),
 
             # Games count for validation
-            pl.col("game_id").shift(1).count().over("team_name").alias("games_played")
+            # Number of earlier games for this team (0 on its first game)
+            (pl.col("game_id").cum_count().over("team_name") - 1).cast(pl.Int32).alias("games_played")
         ])
 
         logger.info("✓ Rolling features: %sg lookback", lookback)
         return rolling_features
 
     def add_rest_days(self, team_games: pl.DataFrame) -> pl.DataFrame:
-        """Calculate rest days between games for each team"""
+        """Calculate rest days between games for each team, restarting each season."""
+        team_games = team_games.sort(["team_name", "game_date"])
         team_games = team_games.with_columns([
-            # Calculate days since last game
-            (pl.col("game_date") - pl.col("game_date").shift(1).over("team_name")).dt.total_days().alias("rest_days")
+            # Days since the team's previous game in the same season (no off-season gaps)
+            (pl.col("game_date") - pl.col("game_date").shift(1)).over(["team_name", "season_id"])
+            .dt.total_days().alias("rest_days")
         ])
 
         # Fill first game of season with reasonable default
@@ -270,13 +273,21 @@ class FeatureEngineer:
 
     def add_season_trends(self, team_games: pl.DataFrame) -> pl.DataFrame:
         """Add season-long trend features"""
+        team_games = team_games.sort(["team_name", "game_date"])
+        season = ["team_name", "season_id"]
+
+        def season_to_date_mean(column: str) -> pl.Expr:
+            # Mean over this season's *earlier* games only; null on the season's first game.
+            # (A plain .mean().over(...) would average the whole season, future games included.)
+            return (pl.col(column).cum_sum() / pl.col(column).cum_count()).shift(1).over(season)
+
         team_games = team_games.with_columns([
-            # Season win percentage (excluding current game)
-            pl.col("win_numeric").shift(1).mean().over(["team_name", "season_id"]).alias("season_win_pct"),
+            # Season win percentage (excluding current and later games)
+            season_to_date_mean("win_numeric").alias("season_win_pct"),
 
             # Season averages
-            pl.col("pts_for").shift(1).mean().over(["team_name", "season_id"]).alias("season_avg_pts"),
-            pl.col("pts_against").shift(1).mean().over(["team_name", "season_id"]).alias("season_avg_pts_allowed"),
+            season_to_date_mean("pts_for").alias("season_avg_pts"),
+            season_to_date_mean("pts_against").alias("season_avg_pts_allowed"),
 
             # Game number in season
             pl.col("game_date").rank().over(["team_name", "season_id"]).alias("game_number_in_season")
