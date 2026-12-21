@@ -57,15 +57,16 @@ class FeatureEngineer:
             'output': project_root / 'data' / 'processed'
         }
 
-    def load_games_data(self) -> pl.DataFrame:
+    def load_games_data(self, path: Optional[Path] = None) -> pl.DataFrame:
         """Load and clean games data from CSV with optimized performance."""
-        if not self.data_paths['games'].exists():
-            raise FileNotFoundError(f"Games data not found at {self.data_paths['games']}")
+        path = Path(path) if path is not None else self.data_paths['games']
+        if not path.exists():
+            raise FileNotFoundError(f"Games data not found at {path}")
 
         # Read scores as decimal-friendly floats so values like 96.0 parse cleanly.
         # They are validated as integer-like before being cast to Int16 to avoid silent corruption.
         df = pl.read_csv(
-            self.data_paths['games'],
+            path,
             schema_overrides={
                 'game_id': pl.Utf8,
                 'pts_home': pl.Float32,
@@ -339,6 +340,89 @@ class FeatureEngineer:
 
         logger.info("✓ Features: %s records, %s cols", len(features), len(available_columns))
         return features
+
+    def load_game_history(self, paths: Optional[list] = None) -> pl.DataFrame:
+        """Load every processed games file (``games_*.csv``) into one completed-games table.
+
+        Later files win when the same game appears twice. Raises FileNotFoundError
+        when there are no games files.
+        """
+        if paths is None:
+            paths = sorted(self.data_paths['output'].glob('games_*.csv'))
+        paths = [Path(p) for p in paths]
+        if not paths:
+            raise FileNotFoundError(f"No games_*.csv files in {self.data_paths['output']}")
+
+        frames = [self.load_games_data(path) for path in paths]
+        history = pl.concat(frames, how='diagonal_relaxed')
+        history = history.unique(subset=['game_id'], keep='last').sort(['game_date', 'game_id'])
+        logger.info("✓ Game history: %s games through %s", history.height, history['game_date'].max())
+        return history
+
+    def matchup_features(self, history: pl.DataFrame, home_abbrev: str, away_abbrev: str,
+                         game_date) -> Optional[Dict]:
+        """Features for an upcoming game, computed exactly as in training.
+
+        The upcoming game is appended to the completed-games ``history`` with no
+        result and run through the same feature steps, so every feature uses only
+        games played before ``game_date``. Returns ``None`` when either team has no
+        earlier games. Otherwise returns ``home`` and ``away`` feature dicts plus
+        each team's ``*_as_of`` (date of its last completed game).
+        """
+        game_date = pl.Series([game_date]).cast(pl.Date)[0]
+        past = history.filter(pl.col('game_date') < game_date)
+
+        teams = {}
+        for side, abbrev in (('home', home_abbrev), ('away', away_abbrev)):
+            played = past.filter(
+                (pl.col('team_abbreviation_home') == abbrev) | (pl.col('team_abbreviation_away') == abbrev)
+            ).sort('game_date')
+            if played.is_empty():
+                logger.warning("No completed games for %s before %s", abbrev, game_date)
+                return None
+            last = played.row(-1, named=True)
+            is_home = last['team_abbreviation_home'] == abbrev
+            teams[side] = {
+                'abbrev': abbrev,
+                'name': last['team_name_home'] if is_home else last['team_name_away'],
+                'season_id': last['season_id'],
+                'last_date': last['game_date'],
+            }
+
+        # A gap of more than ~4 months means a new season has started.
+        latest = max(teams['home']['last_date'], teams['away']['last_date'])
+        season_id = max(teams['home']['season_id'], teams['away']['season_id'])
+        if (game_date - latest).days > 120:
+            season_id = season_id + 1
+
+        upcoming = pl.DataFrame([{
+            'game_id': '__upcoming__',
+            'game_date': game_date,
+            'season_id': season_id,
+            'team_name_home': teams['home']['name'],
+            'team_name_away': teams['away']['name'],
+            'team_abbreviation_home': home_abbrev,
+            'team_abbreviation_away': away_abbrev,
+        }])
+        involved = past.filter(
+            pl.col('team_name_home').is_in([teams['home']['name'], teams['away']['name']])
+            | pl.col('team_name_away').is_in([teams['home']['name'], teams['away']['name']])
+        )
+        combined = pl.concat([involved, upcoming], how='diagonal_relaxed')
+
+        team_games = self.create_team_game_features(combined)
+        team_games = self.create_rolling_features(team_games)
+        team_games = self.add_rest_days(team_games)
+        team_games = self.add_season_trends(team_games)
+        rows = team_games.filter(pl.col('game_id') == '__upcoming__')
+
+        result = {}
+        for side in ('home', 'away'):
+            row = rows.filter(pl.col('team_name') == teams[side]['name']).row(0, named=True)
+            row['is_home'] = side == 'home'
+            result[side] = row
+            result[f'{side}_as_of'] = teams[side]['last_date']
+        return result
 
     def build_features(self, output_file: str = None) -> pl.DataFrame:
         """Main feature engineering pipeline"""

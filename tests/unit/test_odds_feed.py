@@ -197,6 +197,32 @@ def test_fetcher_uses_odds_api_when_key_is_set(monkeypatch):
     assert games['odds_timestamp'].notna().sum() == 2
 
 
+def _recent_history():
+    """(FeatureEngineer, completed games) for the four test teams, ending the day before."""
+    import polars as pl
+    from datetime import timedelta
+    from features.build_features import FeatureEngineer
+
+    engineer = FeatureEngineer.__new__(FeatureEngineer)
+    engineer.config = {'lookback_games': 10, 'min_games_for_rolling': 3}
+    rows = []
+    pairs = [('GSW', 'BOS'), ('LAL', 'MIA'), ('BOS', 'LAL'), ('MIA', 'GSW')]
+    for day in range(8):
+        for slot, (home, away) in enumerate(pairs[day % 2::2]):
+            pts_home, pts_away = 110 + day, 104 + slot
+            row = {
+                'game_id': f'h{day}{slot}', 'game_date': date(2026, 1, 9) - timedelta(days=day),
+                'season_id': 22025, 'team_name_home': home, 'team_name_away': away,
+                'team_abbreviation_home': home, 'team_abbreviation_away': away,
+                'pts_home': pts_home, 'pts_away': pts_away,
+                'home_win': pts_home > pts_away, 'away_win': pts_away > pts_home,
+            }
+            for stat in ('fg_pct', 'fg3_pct', 'ft_pct', 'reb', 'ast', 'stl', 'blk', 'tov'):
+                row[f'{stat}_home'] = row[f'{stat}_away'] = 0.5
+            rows.append(row)
+    return engineer, pl.DataFrame(rows)
+
+
 class _FavourHome:
     """Stub model: home rows win 70% of the time, away rows 30%."""
 
@@ -218,10 +244,12 @@ def test_real_odds_flow_through_to_bet_sizing():
     predictor.model = _FavourHome()
     predictor.feature_columns = ['is_home', 'avg_pts_last_10']
     predictor.metadata = {}
+    predictor._history_cache = _recent_history()  # team stats from completed games
     with patch('predict.predict_games.LiveNBADataFetcher', None):
         predictions = predictor.calculate_betting_edges(predictor.predict_games(games))
 
     assert 'odds_timestamp' in predictions.columns
+    assert (predictions['features_source'] == 'game_history').all()
 
     fresh = pd.Timestamp('2026-01-10T18:00:00Z')
     bets, _ = calculate_daily_bets(predictions, 10000, now=fresh)

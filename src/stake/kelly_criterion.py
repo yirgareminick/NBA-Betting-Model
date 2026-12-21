@@ -30,6 +30,8 @@ class KellyCriterion:
         self.max_daily_stake = self.config.get('max_daily_stake', 0.25)
         # Odds older than this (or without a timestamp) are never sized.
         self.max_odds_age_minutes = self.config.get('max_odds_age_minutes', 30)
+        # Team stats must come from completed games no older than this.
+        self.max_stats_age_days = self.config.get('max_stats_age_days', 7)
 
     def _load_default_config(self) -> Dict:
         """Load default betting configuration."""
@@ -47,6 +49,7 @@ class KellyCriterion:
                 'max_bet_size': 0.1,
                 'max_daily_stake': 0.25,
                 'max_odds_age_minutes': 30,
+                'max_stats_age_days': 7,
             }
 
     def calculate_kelly_fraction(self, p_win: float, odds: float) -> float:
@@ -122,6 +125,13 @@ class KellyCriterion:
             ('future_odds_timestamp', age_minutes < -5),
             ('stale_odds', age_minutes > self.max_odds_age_minutes),
         ]
+        # Predictions say where their team stats came from; only real game history
+        # that is recent enough may be bet on.
+        if 'features_source' in betting_df.columns:
+            rules.append(('placeholder_team_stats', betting_df['features_source'] != 'game_history'))
+        if 'stats_age_days' in betting_df.columns:
+            stats_age = pd.to_numeric(betting_df['stats_age_days'], errors='coerce')
+            rules.append(('stale_team_stats', stats_age > self.max_stats_age_days))
         reasons = pd.Series([None] * len(betting_df), index=betting_df.index, dtype=object)
         for reason, mask in rules:
             mask = pd.Series(mask, index=betting_df.index).fillna(False).astype(bool)

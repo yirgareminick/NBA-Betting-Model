@@ -43,6 +43,7 @@ betting:
   max_bet_size: 0.1           # Maximum bet size as fraction of bankroll (10%)
   max_daily_stake: 0.25       # Maximum total stake per day as fraction of bankroll (25%)
   max_odds_age_minutes: 30    # Odds older than this, or without a timestamp, are never bet
+  max_stats_age_days: 7       # Team stats must come from games played within this many days
   
 # Live odds (The Odds API). The key comes from ODDS_API_KEY in the environment or .env.
 odds:

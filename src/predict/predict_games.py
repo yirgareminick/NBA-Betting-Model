@@ -40,6 +40,30 @@ except ImportError:
     # Fallback if live data fetcher is not available
     LiveNBADataFetcher = None
 
+try:
+    from ingest.realtime_odds_integration import _team_code
+except ImportError:
+    def _team_code(team) -> str:
+        return str(team).strip().upper()
+
+# Feature source label for features computed from completed games (the only
+# source the betting guardrails accept).
+GAME_HISTORY_SOURCE = 'game_history'
+
+
+def load_default_game_history():
+    """Return ``(FeatureEngineer, completed games)`` from data/processed, or None if unavailable."""
+    if FeatureEngineer is None:
+        return None
+    try:
+        engineer = FeatureEngineer()
+        return engineer, engineer.load_game_history()
+    except FileNotFoundError as exc:
+        logger.warning("No game history for live team features (%s); using placeholder stats", exc)
+    except Exception:
+        logger.exception("Could not load game history for live team features")
+    return None
+
 
 class NBAPredictor:
     """NBA game outcome predictor using trained models.
@@ -197,6 +221,8 @@ class NBAPredictor:
             ]
 
         feature_rows = []
+        feature_meta = []
+        history = self._game_history()
 
         for _, game in games_df.iterrows():
             if 'game_date' in game and game['game_date'] is not None:
@@ -214,11 +240,39 @@ class NBAPredictor:
             if pd.isna(home_team) or pd.isna(away_team):
                 continue
 
-            home_features = self._build_team_features(str(home_team), str(away_team), True, game_date)
-            away_features = self._build_team_features(str(away_team), str(home_team), False, game_date)
+            matchup = None
+            if history is not None:
+                engineer, games_history = history
+                matchup = engineer.matchup_features(
+                    games_history, _team_code(home_team), _team_code(away_team), game_date
+                )
 
-            feature_rows.append(self._normalize_feature_row(home_features, feature_columns))
-            feature_rows.append(self._normalize_feature_row(away_features, feature_columns))
+            if matchup is not None:
+                # Same feature code as training, using only games before game_date.
+                # Missing values stay NaN so the model's imputer handles them as in training.
+                home_features, away_features = matchup['home'], matchup['away']
+                stats_as_of = min(matchup['home_as_of'], matchup['away_as_of'])
+                meta = {
+                    'features_source': GAME_HISTORY_SOURCE,
+                    'stats_as_of': stats_as_of,
+                    'stats_age_days': (game_date - stats_as_of).days,
+                }
+                missing_as_nan = True
+            else:
+                home_features = self._build_team_features(str(home_team), str(away_team), True, game_date)
+                away_features = self._build_team_features(str(away_team), str(home_team), False, game_date)
+                meta = {
+                    'features_source': 'missing_team_history' if history is not None else 'placeholder',
+                    'stats_as_of': None,
+                    'stats_age_days': None,
+                }
+                missing_as_nan = False
+
+            feature_rows.append(self._normalize_feature_row(home_features, feature_columns, missing_as_nan))
+            feature_rows.append(self._normalize_feature_row(away_features, feature_columns, missing_as_nan))
+            feature_meta.append(meta)
+
+        self._feature_meta = feature_meta
 
         if not feature_rows:
             return pd.DataFrame(columns=feature_columns)
@@ -227,13 +281,20 @@ class NBAPredictor:
         features_df = features_df.reindex(columns=feature_columns, fill_value=0)
         return features_df
 
-    def _normalize_feature_row(self, feature_row: Dict, feature_columns: list) -> Dict:
+    def _game_history(self):
+        """Completed-games history for live features, loaded once per predictor."""
+        if not hasattr(self, '_history_cache'):
+            self._history_cache = load_default_game_history()
+        return self._history_cache
+
+    def _normalize_feature_row(self, feature_row: Dict, feature_columns: list,
+                               missing_as_nan: bool = False) -> Dict:
         """Align a team feature dict to the exact model schema without duplicating fields."""
         normalized = {}
         for column in feature_columns:
             value = feature_row.get(column)
             if value is None:
-                value = 0
+                value = np.nan if missing_as_nan and column != 'is_home' else 0
             if column == 'is_home':
                 normalized[column] = int(bool(value))
             else:
@@ -421,6 +482,12 @@ class NBAPredictor:
                 'home_odds': game.get('home_odds', None),
                 'away_odds': game.get('away_odds', None)
             }
+            # Say where the team stats came from and how recent they are, so placeholder
+            # or stale stats can be rejected before betting.
+            feature_meta = getattr(self, '_feature_meta', None) or []
+            if i < len(feature_meta):
+                result.update(feature_meta[i])
+
             # Carry the odds quote time and source through so stale odds can be rejected.
             for odds_column in ('odds_timestamp', 'odds_bookmaker'):
                 if odds_column in games_df.columns:
