@@ -386,16 +386,16 @@ poetry run pytest tests/unit/test_daily_betting_pipeline.py tests/integration/te
 
 ## Known issues outside this plan
 
-Report these in the status if they're still present, but don't fix them
-unless I ask:
+Resolved since this plan was written; check they still hold:
 
-- **Feature leakage:** `season_win_pct`, `season_avg_pts` and
-  `season_avg_pts_allowed` in `src/features/build_features.py` average the
-  whole season, future games included. A model trained before this is fixed
-  looks better than it is, so Commit 2's numbers aren't trustworthy until then.
-- **Live data is stubbed:** `LiveNBADataFetcher` returns simulated odds and
-  identical team stats for every team. Real recommendations need a real odds
-  feed with timestamps.
+- **Feature leakage:** fixed by "stop season features leaking future games".
+  Season averages only use earlier games. Models trained before it overstate
+  accuracy, so retrain before trusting Commit 2's numbers.
+- **Live data:** odds come from The Odds API with quote timestamps; team stats
+  come from completed game history ("build live team features from game
+  history"); the pipeline adds last night's results and settles bets first
+  ("add nightly results and settle bets"). Bets are skipped when stats are
+  placeholders or older than `max_stats_age_days`.
 
 ## Done when
 

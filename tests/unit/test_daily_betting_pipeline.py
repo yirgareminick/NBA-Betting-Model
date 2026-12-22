@@ -58,9 +58,12 @@ def healthy():
             patch(f'{MODULE}.calculate_daily_bets', return_value=_bets()) as bets, \
             patch(f'{MODULE}.generate_daily_report', return_value={'recommended_bets': 2, 'expected_value': 190.0}) as report, \
             patch(f'{MODULE}.record_recommendations', return_value=2) as record, \
+            patch(f'{MODULE}.update_results_and_settle',
+                  return_value={'new_games': 7, 'last_game_date': date(2026, 1, 9), 'bets_settled': 3}) as results, \
             patch.object(dbp.DailyBettingPipeline, 'retrain_model_if_needed',
                          return_value={'retrained': False, 'required': False, 'error': None}) as retrain:
-        yield {'predict': predict, 'bets': bets, 'report': report, 'record': record, 'retrain': retrain}
+        yield {'predict': predict, 'bets': bets, 'report': report, 'record': record, 'retrain': retrain,
+               'results': results}
 
 
 def _steps(results):
@@ -197,3 +200,33 @@ def test_main_exit_codes(status, exit_code, monkeypatch):
             dbp.main()
 
     assert exit_info.value.code == exit_code
+
+
+def test_results_update_runs_before_predictions(pipeline, healthy):
+    order = []
+    healthy['results'].side_effect = lambda *a, **k: order.append('results') or {
+        'new_games': 7, 'last_game_date': date(2026, 1, 9), 'bets_settled': 3}
+    healthy['predict'].side_effect = lambda *a, **k: order.append('predict') or _predictions()
+
+    results = pipeline.run_daily_pipeline(TARGET)
+
+    assert order == ['results', 'predict']
+    assert healthy['results'].call_args.args[1] == TARGET
+    assert results['bets_settled'] == 3 and results['new_games'] == 7
+    assert results['status'] == 'completed_successfully'
+
+
+def test_results_update_failure_is_reported_but_not_fatal(pipeline, healthy):
+    healthy['results'].side_effect = ConnectionError("stats.nba.com timed out")
+
+    results = pipeline.run_daily_pipeline(TARGET)
+
+    assert results['status'] == 'completed_with_errors'
+    assert _steps(results) == ['results_update']
+    assert 'timed out' in results['failed_steps'][0]['error']
+    assert results['recommended_bets'] == 2
+
+
+def test_dry_run_does_not_touch_results_or_bet_log(pipeline, healthy):
+    pipeline.run_daily_pipeline(TARGET, dry_run=True)
+    healthy['results'].assert_not_called()

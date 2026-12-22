@@ -33,6 +33,7 @@ from predict.daily_report import generate_daily_report
 from predict.predict_games import predict_daily_games
 from stake.kelly_criterion import calculate_daily_bets
 from tracking.bet_log import record_recommendations
+from ingest.update_game_results import update_results_and_settle
 
 setup_basic_logging()
 logger = logging.getLogger(__name__)
@@ -101,6 +102,19 @@ class DailyBettingPipeline(AutomationBase):
             self.log_message(f"Retrain failed: {e}", "ERROR")
             return {'retrained': False, 'required': required, 'error': str(e)}
     
+    def update_results(self, target_date: date) -> dict:
+        """Add games completed before ``target_date`` to history and settle logged bets."""
+        try:
+            result = update_results_and_settle(self.project_root / "data" / "processed", target_date)
+            self.log_message(
+                f"Results: {result['new_games']} new game(s) through {result['last_game_date']}, "
+                f"{result['bets_settled']} bet(s) settled"
+            )
+            return result
+        except Exception as e:
+            self.log_message(f"Results update failed: {e}", "ERROR")
+            return {'new_games': 0, 'bets_settled': 0, 'results_error': str(e)}
+
     def generate_predictions(self, target_date: date) -> dict:
         """Generate daily predictions."""
         try:
@@ -215,8 +229,10 @@ class DailyBettingPipeline(AutomationBase):
 
         - ``completed_successfully``: every step ran.
         - ``completed_no_games``: predictions ran and there were no games.
-        - ``completed_with_errors``: recommendations were produced, but a later
-          step (bet logging, report, tracking, notifications, optional retrain) failed.
+        - ``completed_with_errors``: recommendations were produced, but a
+          non-blocking step (results update, bet logging, report, tracking,
+          notifications, optional retrain) failed. Without a results update, team
+          stats age and the stake rules stop betting once they are stale.
         - ``failed``: a step that recommendations depend on failed (``failed_step``
           names it); there are no recommendations to act on.
 
@@ -237,6 +253,14 @@ class DailyBettingPipeline(AutomationBase):
         
         step = 'setup'
         try:
+            # Step 0: Record last night's results, so features and settlement are current
+            if not dry_run:
+                step = 'results_update'
+                results_update = self.update_results(target_date)
+                pipeline_results.update(results_update)
+                if results_update.get('results_error'):
+                    self._record_failure(pipeline_results, step, results_update['results_error'])
+
             # Step 1: Check model performance and retrain if needed
             if retrain or not dry_run:
                 step = 'retrain'
