@@ -119,7 +119,9 @@ def record_recommendations(bets_df: pd.DataFrame, model_metadata: Optional[Dict]
             bet.get('away_team'),
             str(bet['best_bet_team']),
             version,
-            float(bet['best_bet_prob']),
+            # The model's own probability (not the market blend that was bet), so
+            # Brier score and calibration judge the model.
+            float(bet['best_bet_model_prob'] if pd.notna(bet.get('best_bet_model_prob')) else bet['best_bet_prob']),
             float(bet['best_bet_odds']),
             bet.get('odds_bookmaker'),
             _iso(bet.get('odds_timestamp')),

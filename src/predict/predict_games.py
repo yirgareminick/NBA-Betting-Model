@@ -46,6 +46,20 @@ except ImportError:
     def _team_code(team) -> str:
         return str(team).strip().upper()
 
+# Share of the betting probability that comes from the model; the rest is the
+# market's (margin-free) probability. Overridden by betting.model_weight.
+DEFAULT_MODEL_WEIGHT = 0.25
+
+
+def _betting_config() -> Dict:
+    """The ``betting`` section of configs/model.yml (empty if unavailable)."""
+    try:
+        with open(project_root / "configs" / "model.yml", 'r', encoding='utf-8') as f:
+            return (yaml.safe_load(f) or {}).get('betting') or {}
+    except (OSError, yaml.YAMLError):
+        return {}
+
+
 # Feature source label for features computed from completed games (the only
 # source the betting guardrails accept).
 GAME_HISTORY_SOURCE = 'game_history'
@@ -503,25 +517,55 @@ class NBAPredictor:
 
         return predictions_df
 
-    def calculate_betting_edges(self, predictions_df: pd.DataFrame) -> pd.DataFrame:
-        """Calculate betting edges based on model probabilities vs market odds."""
+    def calculate_betting_edges(self, predictions_df: pd.DataFrame,
+                                model_weight: Optional[float] = None) -> pd.DataFrame:
+        """Calculate betting edges from a blend of the model's and the market's probabilities.
+
+        The market's probability is the bookmaker's price with its margin removed.
+        The betting probability is ``model_weight`` x model + (1 - ``model_weight``)
+        x market (``betting.model_weight`` in configs/model.yml), so a bet needs the
+        model to disagree strongly with the market, and stakes reflect how much the
+        model is trusted. The edge is that probability minus the price's implied
+        probability (margin included), which the bet has to beat.
+
+        ``home_prob``/``away_prob`` stay the model's own probabilities;
+        ``home_bet_prob``/``away_bet_prob`` are the blended ones that get bet.
+        """
+        if model_weight is None:
+            model_weight = _betting_config().get('model_weight', DEFAULT_MODEL_WEIGHT)
+        model_weight = float(model_weight)
+        if not 0 <= model_weight <= 1:
+            raise ValueError(f"model_weight must be between 0 and 1, got {model_weight}")
+
         predictions_with_edges = predictions_df.copy()
 
         def _safe_implied_prob(odds: pd.Series) -> pd.Series:
+            odds = pd.to_numeric(odds, errors='coerce')
             valid_mask = odds.notna() & (odds > 0)
-            implied_prob = pd.Series(pd.NA, index=odds.index, dtype="Float64")
+            implied_prob = pd.Series(np.nan, index=odds.index, dtype=float)
             implied_prob.loc[valid_mask] = 1 / odds.loc[valid_mask]
             return implied_prob
 
-        predictions_with_edges['home_implied_prob'] = _safe_implied_prob(predictions_with_edges['home_odds'])
-        predictions_with_edges['away_implied_prob'] = _safe_implied_prob(predictions_with_edges['away_odds'])
+        home_implied = _safe_implied_prob(predictions_with_edges['home_odds'])
+        away_implied = _safe_implied_prob(predictions_with_edges['away_odds'])
+        predictions_with_edges['home_implied_prob'] = home_implied
+        predictions_with_edges['away_implied_prob'] = away_implied
 
-        predictions_with_edges['home_edge'] = (
-            predictions_with_edges['home_prob'] - predictions_with_edges['home_implied_prob']
-        )
-        predictions_with_edges['away_edge'] = (
-            predictions_with_edges['away_prob'] - predictions_with_edges['away_implied_prob']
-        )
+        # Market probability without the bookmaker's margin (needs both sides).
+        overround = home_implied + away_implied
+        predictions_with_edges['home_market_prob'] = home_implied / overround
+        predictions_with_edges['away_market_prob'] = away_implied / overround
+
+        predictions_with_edges['model_weight'] = model_weight
+        for side in ('home', 'away'):
+            model_prob = pd.to_numeric(predictions_with_edges[f'{side}_prob'], errors='coerce').astype(float)
+            market_prob = predictions_with_edges[f'{side}_market_prob']
+            predictions_with_edges[f'{side}_bet_prob'] = (
+                model_weight * model_prob + (1 - model_weight) * market_prob
+            )
+            predictions_with_edges[f'{side}_edge'] = (
+                predictions_with_edges[f'{side}_bet_prob'] - predictions_with_edges[f'{side}_implied_prob']
+            )
 
         comparison = predictions_with_edges['home_edge'].gt(predictions_with_edges['away_edge'])
         comparison = comparison.fillna(False)
@@ -538,6 +582,11 @@ class NBAPredictor:
         )
 
         predictions_with_edges['best_bet_prob'] = np.where(
+            comparison,
+            predictions_with_edges['home_bet_prob'],
+            predictions_with_edges['away_bet_prob']
+        )
+        predictions_with_edges['best_bet_model_prob'] = np.where(
             comparison,
             predictions_with_edges['home_prob'],
             predictions_with_edges['away_prob']
