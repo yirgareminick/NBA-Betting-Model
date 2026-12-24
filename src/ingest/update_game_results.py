@@ -2,34 +2,38 @@
 Keep completed-game history current and settle logged bets.
 
 The live feature builder reads ``data/processed/games_*.csv``. The Kaggle
-dataset stops updating, so this module pulls the current season's team game
-log from stats.nba.com (``nba_api`` LeagueGameLog), turns it into the same
-one-row-per-game schema, and writes ``games_live_<season>.csv``. That name
-sorts after the Kaggle files, so its rows win when a game appears in both.
+dataset stops updating, so this module reads the season schedule from the
+nba.com CDN (one request, final scores included), turns completed games into
+the same one-row-per-game schema, and writes ``games_live_<season>.csv``. That
+name sorts after the Kaggle files, so its rows win when a game appears in both.
+
+stats.nba.com is not used: it often never answers requests from home networks.
+The model's features only need scores, results and dates, which the schedule
+has. Box-score columns are written empty.
 
 The same results settle unsettled bets in the bet log. Game ids are the NBA
 ids used by the live scoreboard, so they match the logged bets.
 """
 
 import logging
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Callable, Dict, Iterable, Optional
+from typing import Callable, Dict, Optional
 
 import pandas as pd
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 logger = logging.getLogger(__name__)
 
-SEASON_TYPES = ('Regular Season', 'Playoffs')
-
-# LeagueGameLog column -> games schema suffix (``<name>_home`` / ``<name>_away``)
-_STAT_COLUMNS = {
-    'TEAM_ID': 'team_id', 'TEAM_ABBREVIATION': 'team_abbreviation', 'TEAM_NAME': 'team_name',
-    'MATCHUP': 'matchup', 'WL': 'wl', 'MIN': 'min', 'FGM': 'fgm', 'FGA': 'fga', 'FG_PCT': 'fg_pct',
-    'FG3M': 'fg3m', 'FG3A': 'fg3a', 'FG3_PCT': 'fg3_pct', 'FTM': 'ftm', 'FTA': 'fta', 'FT_PCT': 'ft_pct',
-    'OREB': 'oreb', 'DREB': 'dreb', 'REB': 'reb', 'AST': 'ast', 'STL': 'stl', 'BLK': 'blk',
-    'TOV': 'tov', 'PF': 'pf', 'PTS': 'pts', 'PLUS_MINUS': 'plus_minus',
-}
+SCHEDULE_URL = "https://cdn.nba.com/static/json/staticData/scheduleLeagueV2.json"
+FINAL = 3
+# Game id "0022500101": third digit is the game type (Kaggle's season_id prefix).
+# 2 regular season, 4 playoffs, 5 play-in. Preseason, All-Star and the NBA Cup
+# final (not a regular-season game) are left out, as in the training data.
+GAME_TYPES = {'2', '4', '5'}
+BOX_SCORE_COLUMNS = ('fg_pct', 'fg3_pct', 'ft_pct', 'reb', 'ast', 'stl', 'blk', 'tov')
 
 
 def season_for(day: date) -> str:
@@ -38,51 +42,82 @@ def season_for(day: date) -> str:
     return f"{start}-{str(start + 1)[-2:]}"
 
 
-def fetch_team_game_log(season: str, date_to: date, season_type: str) -> pd.DataFrame:
-    """One row per team per completed game, from stats.nba.com."""
-    from nba_api.stats.endpoints import leaguegamelog
+def fetch_schedule(timeout: float = 30) -> dict:
+    """The current season's schedule from the nba.com CDN, retrying transient failures."""
+    session = requests.Session()
+    retry = Retry(total=3, backoff_factor=2, status_forcelist=(429, 500, 502, 503, 504),
+                  allowed_methods=('GET',))
+    session.mount('https://', HTTPAdapter(max_retries=retry))
+    response = session.get(SCHEDULE_URL, timeout=timeout, headers={
+        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
+                      '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        'Accept': 'application/json',
+        'Referer': 'https://www.nba.com/',
+    })
+    response.raise_for_status()
+    return response.json()
 
-    log = leaguegamelog.LeagueGameLog(
-        season=season,
-        season_type_all_star=season_type,
-        player_or_team_abbreviation='T',
-        date_to_nullable=date_to.strftime('%m/%d/%Y'),
-        timeout=60,
-    )
-    return log.get_data_frames()[0]
+
+def _game_date(game: dict, day: dict) -> Optional[date]:
+    """Eastern calendar date of the game (how the NBA and the training data date games)."""
+    for value, fmt in ((game.get('gameDateEst'), '%Y-%m-%d'), (day.get('gameDate'), '%m/%d/%Y')):
+        if value:
+            try:
+                return datetime.strptime(str(value)[:10], fmt).date()
+            except ValueError:
+                continue
+    return None
 
 
-def team_log_to_games(log: pd.DataFrame) -> pd.DataFrame:
-    """Pair the two team rows of each game into one row with ``_home``/``_away`` columns.
+def _team(team: dict) -> Dict:
+    city, name = (team.get('teamCity') or '').strip(), (team.get('teamName') or '').strip()
+    return {
+        'team_id': team.get('teamId'),
+        'team_abbreviation': team.get('teamTricode'),
+        'team_name': f"{city} {name}".strip(),
+        'pts': team.get('score'),
+    }
 
-    The home team's MATCHUP reads "BOS vs. NYK"; the away team's "NYK @ BOS".
-    Games without exactly one home and one away row (not yet complete) are dropped.
-    """
-    columns = ['game_id', 'game_date', 'season_id', 'home_win', 'away_win']
-    if log is None or log.empty:
-        return pd.DataFrame(columns=columns)
 
-    log = log.copy()
-    log['GAME_ID'] = log['GAME_ID'].astype(str)
-    log['is_home'] = log['MATCHUP'].str.contains(' vs. ', regex=False)
-    complete = log.groupby('GAME_ID')['is_home'].agg(['sum', 'count'])
-    complete = complete[(complete['sum'] == 1) & (complete['count'] == 2)].index
-    log = log[log['GAME_ID'].isin(complete) & log['WL'].isin(['W', 'L'])]
+def schedule_to_games(schedule: dict) -> pd.DataFrame:
+    """Completed games from the CDN schedule, one row each, in the games-file schema."""
+    rows = []
+    for day in schedule.get('leagueSchedule', {}).get('gameDates', []):
+        for game in day.get('games', []):
+            game_id = str(game.get('gameId', ''))
+            if game.get('gameStatus') != FINAL or len(game_id) != 10 or game_id[2] not in GAME_TYPES:
+                continue
+            game_date = _game_date(game, day)
+            home, away = _team(game.get('homeTeam') or {}), _team(game.get('awayTeam') or {})
+            if game_date is None or not home['team_abbreviation'] or not away['team_abbreviation']:
+                logger.warning("Schedule: skipping game %s with missing date or teams", game_id)
+                continue
+            try:
+                pts_home, pts_away = int(home['pts']), int(away['pts'])
+            except (TypeError, ValueError):
+                logger.warning("Schedule: skipping final game %s without scores", game_id)
+                continue
+            if pts_home == pts_away:
+                continue
+            row = {
+                'game_id': game_id,
+                'game_date': game_date,
+                'season_id': int(game_id[2]) * 10000 + 2000 + int(game_id[3:5]),
+            }
+            for side, team, pts in (('home', home, pts_home), ('away', away, pts_away)):
+                row[f'team_id_{side}'] = team['team_id']
+                row[f'team_abbreviation_{side}'] = team['team_abbreviation']
+                row[f'team_name_{side}'] = team['team_name']
+                row[f'pts_{side}'] = pts
+                for column in BOX_SCORE_COLUMNS:
+                    row[f'{column}_{side}'] = None
+            row['home_win'] = pts_home > pts_away
+            row['away_win'] = pts_away > pts_home
+            rows.append(row)
 
-    stats = [c for c in _STAT_COLUMNS if c in log.columns]
-    sides = {}
-    for side, is_home in (('home', True), ('away', False)):
-        rows = log[log['is_home'] == is_home].set_index('GAME_ID')
-        sides[side] = rows[stats].rename(columns={c: f"{_STAT_COLUMNS[c]}_{side}" for c in stats})
-
-    games = sides['home'].join(sides['away'], how='inner')
-    home_rows = log[log['is_home']].set_index('GAME_ID').loc[games.index]
-    games.insert(0, 'season_id', pd.to_numeric(home_rows['SEASON_ID']).astype(int))
-    games.insert(0, 'game_date', pd.to_datetime(home_rows['GAME_DATE']).dt.date)
-    games = games.reset_index().rename(columns={'GAME_ID': 'game_id'})
-    games['home_win'] = games['wl_home'] == 'W'
-    games['away_win'] = games['wl_away'] == 'W'
-    return games.sort_values(['game_date', 'game_id']).reset_index(drop=True)
+    if not rows:
+        return pd.DataFrame(columns=['game_id', 'game_date', 'season_id', 'home_win', 'away_win'])
+    return pd.DataFrame(rows).sort_values(['game_date', 'game_id']).reset_index(drop=True)
 
 
 def winners(games: pd.DataFrame) -> pd.DataFrame:
@@ -94,18 +129,18 @@ def winners(games: pd.DataFrame) -> pd.DataFrame:
 
 
 def update_game_history(processed_dir: Path, through: date,
-                        fetch: Callable[[str, date, str], pd.DataFrame] = fetch_team_game_log,
-                        season_types: Iterable[str] = SEASON_TYPES) -> Dict:
+                        fetch: Callable[[], dict] = fetch_schedule) -> Dict:
     """Write completed games of ``through``'s season, up to and including ``through``.
 
     Returns ``games`` (the season's completed games), ``new_games`` (not in the
     file before), ``last_game_date`` and ``path``. Raises if the fetch fails, so a
     failed update is never mistaken for a day with no games.
     """
-    season = season_for(through)
-    frames = [team_log_to_games(fetch(season, through, season_type)) for season_type in season_types]
-    games = pd.concat([f for f in frames if not f.empty] or frames[:1], ignore_index=True)
-    games = games[pd.to_datetime(games['game_date']).dt.date <= through] if not games.empty else games
+    schedule = fetch()
+    season = schedule.get('leagueSchedule', {}).get('seasonYear') or season_for(through)
+    games = schedule_to_games(schedule)
+    if not games.empty:
+        games = games[pd.to_datetime(games['game_date']).dt.date <= through]
 
     processed_dir = Path(processed_dir)
     processed_dir.mkdir(parents=True, exist_ok=True)
@@ -132,7 +167,7 @@ def update_game_history(processed_dir: Path, through: date,
 
 
 def update_results_and_settle(processed_dir: Path, target_date: date,
-                              fetch: Callable[[str, date, str], pd.DataFrame] = fetch_team_game_log,
+                              fetch: Callable[[], dict] = fetch_schedule,
                               db_path: Optional[Path] = None) -> Dict:
     """Add games completed before ``target_date`` to history, then settle logged bets."""
     try:
