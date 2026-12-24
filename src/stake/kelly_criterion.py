@@ -32,6 +32,8 @@ class KellyCriterion:
         self.max_odds_age_minutes = self.config.get('max_odds_age_minutes', 30)
         # Team stats must come from completed games no older than this.
         self.max_stats_age_days = self.config.get('max_stats_age_days', 7)
+        # An edge above this is treated as a model or data error, not value.
+        self.max_edge = self.config.get('max_edge', 0.10)
 
     def _load_default_config(self) -> Dict:
         """Load default betting configuration."""
@@ -50,6 +52,7 @@ class KellyCriterion:
                 'max_daily_stake': 0.25,
                 'max_odds_age_minutes': 30,
                 'max_stats_age_days': 7,
+                'max_edge': 0.10,
             }
 
     def calculate_kelly_fraction(self, p_win: float, odds: float) -> float:
@@ -123,6 +126,7 @@ class KellyCriterion:
             ('invalid_probability', ~(np.isfinite(p_win) & (p_win > 0) & (p_win < 1))),
             ('missing_edge', ~np.isfinite(edge)),
             ('below_min_edge', edge < self.min_edge),
+            ('suspicious_edge', edge > self.max_edge),
             ('missing_odds_timestamp', odds_time.isna()),
             ('future_odds_timestamp', age_minutes < -5),
             ('stale_odds', age_minutes > self.max_odds_age_minutes),

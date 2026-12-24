@@ -189,9 +189,28 @@ class TestBettingGuardrails(unittest.TestCase):
             'max_bet_size': 0.1,
             'max_daily_stake': 0.25,
             'max_odds_age_minutes': 30,
+            # These tests use large edges to reach the daily cap; the edge limit
+            # has its own tests (test_suspicious_edge_*).
+            'max_edge': 1.0,
         }
         self.kelly = KellyCriterion(self.config)
         self.bankroll = 10000
+
+    def test_suspicious_edge_is_never_bet(self):
+        kelly = KellyCriterion({**self.config, 'max_edge': 0.10})
+        result = kelly.calculate_bet_sizes(self._frame([0.55, 0.65], [2.0, 2.0]), self.bankroll, now=self.NOW)
+
+        by_game = result.set_index('game_id')
+        self.assertIsNone(by_game.loc['g0', 'exclusion_reason'])       # 5% edge: bet
+        self.assertTrue(by_game.loc['g0', 'recommended_bet'])
+        self.assertEqual(by_game.loc['g1', 'exclusion_reason'], 'suspicious_edge')  # 15% edge
+        self.assertFalse(by_game.loc['g1', 'recommended_bet'])
+        self.assertEqual(by_game.loc['g1', 'stake_amount'], 0.0)
+
+    def test_suspicious_edge_limit_defaults_to_ten_percent(self):
+        defaults = {k: v for k, v in self.config.items() if k != 'max_edge'}
+        self.assertEqual(KellyCriterion(defaults).max_edge, 0.10)
+        self.assertEqual(KellyCriterion().max_edge, 0.10)  # configs/model.yml
 
     def _frame(self, probs, odds, timestamps=None):
         odds = pd.Series(odds, dtype=object)
