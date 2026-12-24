@@ -6,6 +6,11 @@ import requests
 from datetime import datetime, date, timedelta
 from nba_api.live.nba.endpoints import scoreboard
 
+try:
+    from .realtime_odds_integration import _team_code
+except ImportError:  # run as a standalone script
+    from realtime_odds_integration import _team_code
+
 logger = logging.getLogger(__name__)
 
 
@@ -22,6 +27,14 @@ class LiveNBADataFetcher:
         """Get NBA games for specified date."""
         if target_date is None:
             target_date = date.today()
+
+        # ESPN first: it takes a date. The NBA live scoreboard only lists today's
+        # games and cdn.nba.com often refuses scripts.
+        games = self._get_fallback_games(target_date)
+        if not games.empty:
+            return games
+        if target_date != date.today():
+            return games
 
         try:
             board = scoreboard.ScoreBoard()
@@ -50,13 +63,13 @@ class LiveNBADataFetcher:
             return pd.DataFrame(games)
 
         except Exception as e:
-            logger.exception("Error fetching NBA games")
-            return self._get_fallback_games(target_date)
+            logger.warning("NBA scoreboard unavailable (%s)", type(e).__name__)
+            return pd.DataFrame()
 
     def _get_fallback_games(self, target_date: date) -> pd.DataFrame:
         """Fallback using ESPN API."""
         try:
-            url = "http://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard"
+            url = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard"
             params = {'dates': target_date.strftime('%Y%m%d')}
 
             response = self.session.get(url, params=params, timeout=10)
@@ -76,8 +89,8 @@ class LiveNBADataFetcher:
                         games.append({
                             'game_id': event['id'],
                             'game_date': target_date,
-                            'home_team': home_team,
-                            'away_team': away_team,
+                            'home_team': _team_code(home_team),  # NBA codes (GS -> GSW)
+                            'away_team': _team_code(away_team),
                             'game_time': event.get('date', ''),
                             'game_status': competition.get('status', {}).get('type', {}).get('name', ''),
                             'arena': competition.get('venue', {}).get('fullName', ''),

@@ -193,3 +193,37 @@ def test_team_names_follow_the_team_code_across_sources(tmp_path):
         set(history.filter(pl.col('team_abbreviation_away') == team)['team_name_away'])
     assert names == {'New ' + last['team_name_home']}
     assert history.height == old.height + 1
+
+
+def test_games_files_with_kaggle_timestamps_load(tmp_path):
+    games = _random_league(seed=4).with_columns(
+        (pl.col('game_date').cast(pl.Utf8) + ' 00:00:00').alias('game_date'))
+    games.write_csv(tmp_path / 'games_2000_2001.csv')
+
+    history = _engineer().load_game_history([tmp_path / 'games_2000_2001.csv'])
+
+    assert history['game_date'].dtype == pl.Date
+    assert history['game_date'].min() == _random_league(seed=4)['game_date'].min()
+
+
+def test_predictions_say_when_the_model_is_a_fallback():
+    predictor = _predictor(None)
+    predictor.is_fallback = True
+    assert bool(predictor.predict_games(_upcoming('LAL', 'BOS', date(2026, 1, 10))).loc[0, 'model_is_fallback'])
+
+    predictor.is_fallback = False
+    assert not bool(predictor.predict_games(_upcoming('LAL', 'BOS', date(2026, 1, 10))).loc[0, 'model_is_fallback'])
+
+
+def test_fallback_model_predictions_are_never_bet():
+    kelly = KellyCriterion({'min_edge': 0.02, 'max_bet_size': 0.1, 'kelly_fraction': 0.5})
+    frame = pd.concat([_bet_frame(features_source='game_history', stats_age_days=1, model_is_fallback=True),
+                       _bet_frame(features_source='game_history', stats_age_days=1, model_is_fallback=False)],
+                      ignore_index=True)
+
+    result = kelly.calculate_bet_sizes(frame, 10000, now=NOW)
+
+    by_model = result.set_index('model_is_fallback')
+    assert by_model.loc[True, 'exclusion_reason'] == 'fallback_model'
+    assert by_model.loc[False, 'exclusion_reason'] is None
+    assert not by_model.loc[True, 'recommended_bet'] and by_model.loc[False, 'recommended_bet']

@@ -278,6 +278,13 @@ class DailyBettingPipeline(AutomationBase):
             if prediction_results.get('error') or prediction_results.get('predictions') is None:
                 return self._fail(pipeline_results, step, prediction_results.get('error', 'no predictions returned'))
             
+            predictions = prediction_results['predictions']
+            if 'model_is_fallback' in predictions.columns and predictions['model_is_fallback'].fillna(False).any():
+                # Not fatal (every game is excluded from betting), but never a quiet success.
+                self._record_failure(pipeline_results, 'model',
+                                     'no valid trained model: fallback classifier in use, '
+                                     'all games excluded from betting; retrain the model')
+
             if prediction_results['games_found'] == 0:
                 self.log_message("No games today")
                 status = 'completed_with_errors' if pipeline_results['failed_steps'] else 'completed_no_games'

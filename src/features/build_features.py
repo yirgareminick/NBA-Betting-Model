@@ -89,8 +89,8 @@ class FeatureEngineer:
 
         # Clean and standardize
         df = df.with_columns([
-            # Parse game date
-            pl.col("game_date").str.strptime(pl.Date, "%Y-%m-%d").alias("game_date"),
+            # Parse game date ("2024-01-10" or Kaggle's "2024-01-10 00:00:00")
+            pl.col("game_date").cast(pl.Utf8).str.slice(0, 10).str.strptime(pl.Date, "%Y-%m-%d").alias("game_date"),
 
             # Create unique game identifier
             pl.col("game_id").cast(pl.Utf8).alias("game_id"),

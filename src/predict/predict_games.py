@@ -480,7 +480,9 @@ class NBAPredictor:
                 'predicted_winner': game['home_team'] if home_prob > away_prob else game['away_team'],
                 'confidence': max(home_prob, away_prob),
                 'home_odds': game.get('home_odds', None),
-                'away_odds': game.get('away_odds', None)
+                'away_odds': game.get('away_odds', None),
+                # A fallback classifier predicts the base rate for every game; never bet on it.
+                'model_is_fallback': bool(getattr(self, 'is_fallback', False)),
             }
             # Say where the team stats came from and how recent they are, so placeholder
             # or stale stats can be rejected before betting.

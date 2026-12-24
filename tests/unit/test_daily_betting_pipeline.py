@@ -230,3 +230,23 @@ def test_results_update_failure_is_reported_but_not_fatal(pipeline, healthy):
 def test_dry_run_does_not_touch_results_or_bet_log(pipeline, healthy):
     pipeline.run_daily_pipeline(TARGET, dry_run=True)
     healthy['results'].assert_not_called()
+
+
+def test_fallback_model_is_reported_not_a_quiet_success(pipeline, healthy):
+    predictions = _predictions()
+    predictions['model_is_fallback'] = True
+    healthy['predict'].return_value = predictions
+
+    results = pipeline.run_daily_pipeline(TARGET)
+
+    assert results['status'] == 'completed_with_errors'
+    assert _steps(results) == ['model']
+    assert 'retrain' in results['failed_steps'][0]['error']
+
+
+def test_trained_model_is_not_reported(pipeline, healthy):
+    predictions = _predictions()
+    predictions['model_is_fallback'] = False
+    healthy['predict'].return_value = predictions
+
+    assert pipeline.run_daily_pipeline(TARGET)['status'] == 'completed_successfully'

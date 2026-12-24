@@ -117,6 +117,8 @@ class KellyCriterion:
 
         # The first matching rule names the reason.
         rules = [
+            ('fallback_model', betting_df['model_is_fallback'].fillna(False).astype(bool)
+             if 'model_is_fallback' in betting_df.columns else False),
             ('missing_odds', ~(np.isfinite(odds) & (odds > 1))),
             ('invalid_probability', ~(np.isfinite(p_win) & (p_win > 0) & (p_win < 1))),
             ('missing_edge', ~np.isfinite(edge)),
