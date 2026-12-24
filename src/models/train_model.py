@@ -435,6 +435,8 @@ def train_model(config: dict = None) -> dict:
 if __name__ == "__main__":
     import argparse
 
+    logging.basicConfig(level=logging.INFO, format='[%(asctime)s] %(levelname)s: %(message)s')
+
     parser = argparse.ArgumentParser(description="NBA Model Training")
     parser.add_argument("--config", type=Path, help="Path to config YAML file")
     args = parser.parse_args()

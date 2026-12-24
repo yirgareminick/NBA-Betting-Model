@@ -499,6 +499,8 @@ def build_features(config_path: Optional[Path] = None,
 if __name__ == "__main__":
     import argparse
 
+    logging.basicConfig(level=logging.INFO, format='[%(asctime)s] %(levelname)s: %(message)s')
+
     parser = argparse.ArgumentParser(description="NBA Feature Engineering Pipeline")
     parser.add_argument("--config", type=Path, help="Path to config YAML file")
     parser.add_argument("--output", type=str, help="Output file path")
