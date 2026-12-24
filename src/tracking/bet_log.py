@@ -21,6 +21,12 @@ from typing import Dict, Optional
 import numpy as np
 import pandas as pd
 
+try:
+    from ingest.realtime_odds_integration import _team_code
+except ImportError:
+    def _team_code(team) -> str:
+        return str(team).strip().upper()
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parents[2] / "data" / "performance.db"
@@ -145,8 +151,11 @@ def record_recommendations(bets_df: pd.DataFrame, model_metadata: Optional[Dict]
 def settle_results(results_df: pd.DataFrame, db_path: Optional[Path] = None) -> int:
     """Fill in outcome, profit and closing odds for unsettled bets. Returns rows settled.
 
-    ``results_df`` needs ``game_id`` and ``winner`` (the winning team, as logged).
-    Optional ``home_closing_odds`` / ``away_closing_odds`` give the closing
+    ``results_df`` needs ``game_id`` and ``winner`` (the winning team's code).
+    With ``game_date``, ``home_team`` and ``away_team`` too, bets logged under
+    another source's game id (e.g. an ESPN id against NBA results) are matched
+    by date and teams. Team codes are compared after normalizing aliases
+    (GS = GSW). Optional ``home_closing_odds`` / ``away_closing_odds`` give the closing
     decimal price for each side, used for closing-line value. Bets already
     settled, or for games not in ``results_df``, are left untouched.
     """
@@ -162,12 +171,22 @@ def settle_results(results_df: pd.DataFrame, db_path: Optional[Path] = None) -> 
             if winner is None or pd.isna(winner):
                 continue
 
+            winner = _team_code(winner)
             bets = connection.execute(
                 "SELECT id, team, home_team, away_team, odds_taken, stake FROM bet_log "
                 "WHERE game_id = ? AND won IS NULL",
                 (game_id,),
             ).fetchall()
+            if not bets and all(pd.notna(result.get(c)) for c in ('game_date', 'home_team', 'away_team')):
+                same_day = connection.execute(
+                    "SELECT id, team, home_team, away_team, odds_taken, stake FROM bet_log "
+                    "WHERE substr(game_date, 1, 10) = ? AND won IS NULL",
+                    (str(result['game_date'])[:10],),
+                ).fetchall()
+                matchup = (_team_code(result['home_team']), _team_code(result['away_team']))
+                bets = [bet for bet in same_day if (_team_code(bet[2]), _team_code(bet[3])) == matchup]
             for bet_id, team, home_team, away_team, odds_taken, stake in bets:
+                team, home_team, away_team = _team_code(team), _team_code(home_team), _team_code(away_team)
                 if winner not in (home_team, away_team) and winner != team:
                     logger.warning("Bet log: winner %r is not a team in game %s; not settled", winner, game_id)
                     continue

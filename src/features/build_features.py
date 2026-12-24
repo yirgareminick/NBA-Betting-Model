@@ -344,7 +344,8 @@ class FeatureEngineer:
     def load_game_history(self, paths: Optional[list] = None) -> pl.DataFrame:
         """Load every processed games file (``games_*.csv``) into one completed-games table.
 
-        Later files win when the same game appears twice. Raises FileNotFoundError
+        Later files win when the same game appears twice. Each team code gets
+        the team name of its most recent game. Raises FileNotFoundError
         when there are no games files.
         """
         if paths is None:
@@ -356,6 +357,23 @@ class FeatureEngineer:
         frames = [self.load_games_data(path) for path in paths]
         history = pl.concat(frames, how='diagonal_relaxed')
         history = history.unique(subset=['game_id'], keep='last').sort(['game_date', 'game_id'])
+
+        # Sources spell some teams differently ("LA Clippers" / "Los Angeles
+        # Clippers"). Features group by team name, so give each team code the
+        # name of its most recent game; otherwise its games would split in two.
+        sides = [
+            history.select(pl.col('game_date'), pl.col(f'team_abbreviation_{side}').alias('abbrev'),
+                           pl.col(f'team_name_{side}').alias('name'))
+            for side in ('home', 'away')
+        ]
+        latest_names = (pl.concat(sides).drop_nulls().sort('game_date')
+                        .group_by('abbrev').agg(pl.col('name').last()))
+        for side in ('home', 'away'):
+            history = (history.join(latest_names.rename({'abbrev': f'team_abbreviation_{side}',
+                                                         'name': '_latest_name'}),
+                                    on=f'team_abbreviation_{side}', how='left')
+                       .with_columns(pl.coalesce('_latest_name', f'team_name_{side}').alias(f'team_name_{side}'))
+                       .drop('_latest_name'))
         logger.info("✓ Game history: %s games through %s", history.height, history['game_date'].max())
         return history
 

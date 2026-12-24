@@ -172,3 +172,24 @@ def test_bets_require_recent_real_team_stats(source, age, reason):
 
     assert result.loc[0, 'exclusion_reason'] == reason
     assert bool(result.loc[0, 'recommended_bet']) is (reason is None)
+
+
+def test_team_names_follow_the_team_code_across_sources(tmp_path):
+    """Kaggle says "Los Angeles Clippers", ESPN "LA Clippers": one team, one history."""
+    old = _random_league(seed=4).with_columns(pl.col('game_date').cast(pl.Utf8))
+    old.write_csv(tmp_path / 'games_2023_2024.csv')
+    last = old.tail(1).row(0, named=True)
+    new = old.tail(1).with_columns(
+        pl.lit('live1').alias('game_id'),
+        pl.lit(str(date.fromisoformat(last['game_date']) + timedelta(days=3))).alias('game_date'),
+        (pl.lit('New ') + pl.col('team_name_home')).alias('team_name_home'),
+    )
+    new.write_csv(tmp_path / 'games_live_2024_25.csv')
+
+    history = _engineer().load_game_history(sorted(tmp_path.glob('games_*.csv')))
+
+    team = last['team_abbreviation_home']
+    names = set(history.filter(pl.col('team_abbreviation_home') == team)['team_name_home']) | \
+        set(history.filter(pl.col('team_abbreviation_away') == team)['team_name_away'])
+    assert names == {'New ' + last['team_name_home']}
+    assert history.height == old.height + 1

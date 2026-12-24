@@ -217,7 +217,7 @@ def test_results_update_runs_before_predictions(pipeline, healthy):
 
 
 def test_results_update_failure_is_reported_but_not_fatal(pipeline, healthy):
-    healthy['results'].side_effect = ConnectionError("stats.nba.com timed out")
+    healthy['results'].side_effect = ConnectionError("site.api.espn.com timed out")
 
     results = pipeline.run_daily_pipeline(TARGET)
 
