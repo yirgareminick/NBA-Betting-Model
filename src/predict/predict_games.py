@@ -490,10 +490,13 @@ class NBAPredictor:
             if i < len(feature_meta):
                 result.update(feature_meta[i])
 
-            # Carry the odds quote time and source through so stale odds can be rejected.
-            for odds_column in ('odds_timestamp', 'odds_bookmaker'):
+            # Carry the odds quote time and source, and the game's start time, through
+            # so stale odds and games already under way (live odds) can be rejected.
+            for odds_column in ('odds_timestamp', 'odds_bookmaker', 'commence_time'):
                 if odds_column in games_df.columns:
                     result[odds_column] = game.get(odds_column)
+            if pd.isna(result.get('commence_time', pd.NaT)) and 'game_time' in games_df.columns:
+                result['commence_time'] = pd.to_datetime(game.get('game_time'), utc=True, errors='coerce')
             results.append(result)
 
         predictions_df = pd.DataFrame(results)

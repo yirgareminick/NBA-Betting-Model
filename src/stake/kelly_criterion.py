@@ -127,6 +127,12 @@ class KellyCriterion:
             ('future_odds_timestamp', age_minutes < -5),
             ('stale_odds', age_minutes > self.max_odds_age_minutes),
         ]
+        # Once a game starts the odds are live in-game prices; the pre-game model
+        # must not be compared against them. Unknown start time: not bet either.
+        if 'commence_time' in betting_df.columns:
+            start = pd.to_datetime(betting_df['commence_time'], utc=True, errors='coerce')
+            rules.insert(2, ('missing_start_time', start.isna()))
+            rules.insert(2, ('game_started', start <= now))
         # Predictions say where their team stats came from; only real game history
         # that is recent enough may be bet on.
         if 'features_source' in betting_df.columns:

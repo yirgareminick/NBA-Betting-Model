@@ -66,6 +66,9 @@ def attach_odds_to_games(games_df: pd.DataFrame, odds_df: Optional[pd.DataFrame]
     result['away_odds'] = np.nan
     result['odds_timestamp'] = pd.Series(pd.NaT, index=result.index, dtype='datetime64[ns, UTC]')
     result['odds_bookmaker'] = pd.Series([None] * len(result), index=result.index, dtype=object)
+    # Scheduled start: once a game starts, the API quotes live in-game odds, which
+    # the pre-game model must never be compared against.
+    result['commence_time'] = pd.Series(pd.NaT, index=result.index, dtype='datetime64[ns, UTC]')
 
     if result.empty or odds_df is None or odds_df.empty:
         return result
@@ -94,6 +97,7 @@ def attach_odds_to_games(games_df: pd.DataFrame, odds_df: Optional[pd.DataFrame]
         result.at[idx, 'away_odds'] = float(quote['away_odds'])
         result.at[idx, 'odds_timestamp'] = pd.to_datetime(quote['odds_timestamp'], utc=True, errors='coerce')
         result.at[idx, 'odds_bookmaker'] = quote['odds_bookmaker']
+        result.at[idx, 'commence_time'] = pd.to_datetime(quote['commence_time'], utc=True, errors='coerce')
         matched += 1
 
     if matched < len(result):

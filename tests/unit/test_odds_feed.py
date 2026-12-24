@@ -166,6 +166,9 @@ def test_attach_matches_by_team_and_eastern_date():
     # No quote for DEN-PHX: odds stay missing, so the game is never bet.
     assert np.isnan(games.loc['nba3', 'home_odds'])
     assert pd.isna(games.loc['nba3', 'odds_timestamp'])
+    # The scheduled start comes along, so games already under way can be rejected.
+    assert games.loc['nba1', 'commence_time'] == pd.Timestamp('2026-01-11T00:30:00Z')
+    assert pd.isna(games.loc['nba3', 'commence_time'])
 
 
 def test_attach_ignores_same_matchup_on_another_date():
@@ -260,3 +263,51 @@ def test_real_odds_flow_through_to_bet_sizing():
     stale_bets, _ = calculate_daily_bets(predictions, 10000, now=later)
     assert not stale_bets['recommended_bet'].any()
     assert set(stale_bets['exclusion_reason'].dropna()) <= {'stale_odds', 'below_min_edge'}
+
+
+
+def test_games_under_way_are_never_bet():
+    """After tip-off the API quotes live in-game odds; the pre-game model must not bet them."""
+    odds = _integrator().parse_odds_response(_api_response())
+    games = attach_odds_to_games(_games(), odds).dropna(subset=['home_odds'])
+
+    predictor = NBAPredictor.__new__(NBAPredictor)
+    predictor.model = _FavourHome()
+    predictor.feature_columns = ['is_home', 'avg_pts_last_10']
+    predictor.metadata = {}
+    predictor._history_cache = _recent_history()
+    with patch('predict.predict_games.LiveNBADataFetcher', None):
+        predictions = predictor.calculate_betting_edges(predictor.predict_games(games))
+    assert predictions['commence_time'].notna().all()
+
+    # 01:00 UTC: GSW-BOS (00:30) has started, LAL-MIA (03:00) has not. Odds are fresh.
+    now = pd.Timestamp('2026-01-11T01:00:00Z')
+    predictions['odds_timestamp'] = now - pd.Timedelta(minutes=1)
+    bets, _ = calculate_daily_bets(predictions, 10000, now=now)
+
+    by_game = bets.set_index('game_id')
+    assert by_game.loc['nba1', 'exclusion_reason'] == 'game_started'
+    assert not by_game.loc['nba1', 'recommended_bet']
+    assert by_game.loc['nba2', 'exclusion_reason'] != 'game_started'
+
+
+def test_unknown_start_time_is_never_bet():
+    predictions = pd.DataFrame({
+        'game_id': ['g1'], 'best_bet_prob': [0.6], 'best_bet_odds': [2.0], 'best_bet_edge': [0.1],
+        'odds_timestamp': [pd.Timestamp('2026-01-10T18:00:00Z')], 'commence_time': [pd.NaT],
+    })
+    bets, _ = calculate_daily_bets(predictions, 10000, now=pd.Timestamp('2026-01-10T18:01:00Z'))
+    assert bets.loc[0, 'exclusion_reason'] == 'missing_start_time'
+
+
+def test_start_time_falls_back_to_the_scoreboard_time():
+    games = _games().head(1).assign(home_odds=1.9, away_odds=1.9, game_time='2026-01-11T00:30Z')
+
+    predictor = NBAPredictor.__new__(NBAPredictor)
+    predictor.model = _FavourHome()
+    predictor.feature_columns = ['is_home', 'avg_pts_last_10']
+    predictor.metadata = {}
+    predictor._history_cache = _recent_history()
+    predictions = predictor.predict_games(games)
+
+    assert predictions.loc[0, 'commence_time'] == pd.Timestamp('2026-01-11T00:30:00Z')
