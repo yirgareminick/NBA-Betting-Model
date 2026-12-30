@@ -31,6 +31,8 @@ from urllib3.util.retry import Retry
 try:
     from .realtime_odds_integration import _team_code
 except ImportError:  # run as a standalone script
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     from realtime_odds_integration import _team_code
 
 logger = logging.getLogger(__name__)
@@ -218,3 +220,41 @@ def update_results_and_settle(processed_dir: Path, target_date: date,
         'last_game_date': update['last_game_date'],
         'bets_settled': settled,
     }
+
+
+def backfill_seasons(processed_dir: Path, first_season: int, through: Optional[date] = None,
+                     fetch: Callable[[date], dict] = None, pause: float = 0.2) -> Dict[str, Dict]:
+    """Store every season from ``first_season`` (its start year, e.g. 2023 for
+    2023-24) up to the one containing ``through`` (default: yesterday).
+
+    Each season reads October 1 to June 30, one request per day (a full season
+    takes a few minutes); seasons already stored only re-read their last days.
+    Returns each season's update, keyed by season string.
+    """
+    through = through or date.today() - timedelta(days=1)
+    last_season = int(season_for(through)[:4])
+    if first_season > last_season:
+        raise ValueError(f"first_season {first_season} is after the current season {last_season}")
+
+    updates = {}
+    for start_year in range(first_season, last_season + 1):
+        season_end = min(date(start_year + 1, 6, 30), through)
+        logger.info("Backfilling %s through %s", season_for(season_end), season_end)
+        updates[season_for(season_end)] = update_game_history(processed_dir, season_end, fetch=fetch, pause=pause)
+    return updates
+
+
+if __name__ == "__main__":
+    import argparse
+
+    logging.basicConfig(level=logging.INFO, format='[%(asctime)s] %(levelname)s: %(message)s')
+    parser = argparse.ArgumentParser(description="Store completed NBA games from ESPN in data/processed")
+    parser.add_argument("--from-season", type=int, required=True,
+                        help="First season's start year, e.g. 2023 for 2023-24")
+    parser.add_argument("--processed-dir", type=Path,
+                        default=Path(__file__).resolve().parent.parent.parent / "data" / "processed")
+    args = parser.parse_args()
+
+    for season, update in backfill_seasons(args.processed_dir, args.from_season).items():
+        logger.info("%s: %s games (%s new) through %s -> %s", season, len(update['games']),
+                    update['new_games'], update['last_game_date'], update['path'].name)

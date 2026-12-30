@@ -249,3 +249,26 @@ def test_date_and_team_match_needs_the_same_matchup(tmp_path):
                            {'model_sha256': 'abc', 'created_at': 'now'}, db_path=db)
     games = pd.concat([scoreboard_to_games({'events': e}, d) for d, e in DAYS.items()])
     assert settle_results(winners(games), db_path=db) == 0  # home and away reversed
+
+
+def test_backfill_stores_each_season_in_its_own_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(ugr, 'season_start', lambda day: date(int(season_for(day)[:4]), 10, 1))
+    days = {date(2023, 10, 24): [_event('a', 'BOS', 'NY', 110, 100, year=2024)],
+            date(2024, 6, 17): [_event('b', 'BOS', 'MIA', 106, 88, season_type=3, year=2024)],
+            date(2024, 10, 22): [_event('c', 'LAL', 'GS', 99, 108, year=2025)]}
+    espn = _FakeESPN(days)
+
+    updates = ugr.backfill_seasons(tmp_path, 2023, through=date(2024, 10, 23), fetch=espn, pause=0)
+
+    assert list(updates) == ['2023-24', '2024-25']
+    assert updates['2023-24']['games']['game_id'].tolist() == ['a', 'b']
+    assert updates['2023-24']['games']['season_id'].tolist() == [22023, 42023]
+    assert updates['2024-25']['games']['game_id'].tolist() == ['c']
+    assert sorted(p.name for p in tmp_path.glob('*.csv')) == ['games_live_2023_24.csv', 'games_live_2024_25.csv']
+    assert min(espn.calls) == date(2023, 10, 1) and max(espn.calls) == date(2024, 10, 23)
+    assert date(2024, 7, 15) not in espn.calls  # off-season is skipped
+
+
+def test_backfill_rejects_a_future_season(tmp_path):
+    with pytest.raises(ValueError):
+        ugr.backfill_seasons(tmp_path, 2030, through=date(2026, 12, 1), fetch=_FakeESPN(), pause=0)
