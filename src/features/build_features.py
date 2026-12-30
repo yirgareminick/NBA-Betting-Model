@@ -13,11 +13,14 @@ Data Sources:
 import logging
 import polars as pl
 from pathlib import Path
-from datetime import datetime
+from datetime import date, datetime
 from typing import Dict, Optional
 import yaml
 
 logger = logging.getLogger(__name__)
+
+# First season trained on (start year). Earlier eras scored very differently.
+DEFAULT_MIN_SEASON = 2015
 
 
 class FeatureEngineer:
@@ -442,12 +445,21 @@ class FeatureEngineer:
             result[f'{side}_as_of'] = teams[side]['last_date']
         return result
 
-    def build_features(self, output_file: str = None) -> pl.DataFrame:
-        """Main feature engineering pipeline"""
+    def build_features(self, output_file: str = None, min_season: Optional[int] = None) -> pl.DataFrame:
+        """Build training features from every games file (``games_*.csv``).
+
+        Features are computed over the full history, the same way live features
+        are, then only games from ``min_season`` (a season's start year, e.g. 2015
+        for 2015-16; config ``min_season``) onward are kept. Scoring levels have
+        changed too much across eras for older seasons to train on, but their
+        games still feed the rolling stats of the first kept games.
+        """
         logger.info("🏀 Feature Engineering Pipeline")
+        if min_season is None:
+            min_season = int(self.config.get('min_season', DEFAULT_MIN_SEASON))
 
         # Load data
-        games_df = self.load_games_data()
+        games_df = self.load_game_history()
 
         # Create team-game level features
         team_games = self.create_team_game_features(games_df)
@@ -461,6 +473,8 @@ class FeatureEngineer:
 
         # Prepare final feature matrix
         features = self.prepare_final_features(team_games)
+        features = features.filter(pl.col('game_date') >= date(min_season, 8, 1))
+        logger.info("✓ Training seasons: %s-%s onward", min_season, str(min_season + 1)[-2:])
 
         # Save results
         if output_file is None:
@@ -473,6 +487,7 @@ class FeatureEngineer:
             'created_at': datetime.now().isoformat(),
             'config': self.config,
             'records': len(features),
+            'min_season': min_season,
             'features': features.columns,
             'date_range': {
                 'start': str(features['game_date'].min()),
@@ -490,10 +505,10 @@ class FeatureEngineer:
 
 
 def build_features(config_path: Optional[Path] = None,
-                  output_file: Optional[str] = None) -> pl.DataFrame:
+                  output_file: Optional[str] = None, min_season: Optional[int] = None) -> pl.DataFrame:
     """Convenience function to run feature engineering"""
     engineer = FeatureEngineer(config_path)
-    return engineer.build_features(output_file)
+    return engineer.build_features(output_file, min_season=min_season)
 
 
 if __name__ == "__main__":
@@ -505,6 +520,8 @@ if __name__ == "__main__":
     parser.add_argument("--config", type=Path, help="Path to config YAML file")
     parser.add_argument("--output", type=str, help="Output file path")
     parser.add_argument("--lookback", type=int, default=10, help="Lookback games for rolling features")
+    parser.add_argument("--min-season", type=int, default=None,
+                        help=f"First training season's start year (default {DEFAULT_MIN_SEASON})")
 
     args = parser.parse_args()
 
@@ -514,6 +531,6 @@ if __name__ == "__main__":
     else:
         config_path = None
 
-    features = build_features(config_path, args.output)
+    features = build_features(config_path, args.output, min_season=args.min_season)
     logger.info("\n📋 Sample features:")
     logger.info("%s", features.head().to_pandas().to_string())

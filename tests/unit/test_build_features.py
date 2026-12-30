@@ -167,3 +167,24 @@ def test_features_do_not_change_when_later_results_change(cutoff_day):
 
     assert before.height > 0
     assert before.equals(after), "a feature used results from games after the cutoff"
+
+
+def test_training_uses_every_games_file_from_min_season(tmp_path):
+    """Old seasons are dropped from training but still feed the first kept games' history."""
+    games = _random_league(seed=3).with_columns(pl.col('game_date').cast(pl.Utf8))
+    games.filter(pl.col('season_id') == 22022).write_csv(tmp_path / 'games_2022_2023.csv')
+    games.filter(pl.col('season_id') == 22023).write_csv(tmp_path / 'games_live_2023_24.csv')
+
+    engineer = _engineer(min_games=3, lookback=3)
+    engineer.data_paths = {'output': tmp_path}
+    features = engineer.build_features(str(tmp_path / 'features.parquet'), min_season=2023)
+
+    assert features['game_date'].min() >= date(2023, 8, 1)
+    assert features['game_id'].n_unique() == games.filter(pl.col('season_id') == 22023).height
+    # The first 2023-24 games carry rolling stats from 2022-23 games.
+    first = features.sort('game_date').head(4)
+    assert first['avg_pts_last_3'].is_not_null().all()
+    assert first['season_win_pct'].is_null().all()  # season stats restart
+
+    everything = engineer.build_features(str(tmp_path / 'all.parquet'), min_season=2015)
+    assert everything['game_date'].min() < date(2023, 1, 1)
