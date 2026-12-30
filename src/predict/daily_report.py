@@ -3,7 +3,9 @@ Daily betting report generator with multiple output formats.
 """
 import logging
 from datetime import date, datetime
-from typing import Dict
+from typing import Dict, Optional
+
+import pandas as pd
 from pathlib import Path
 from .predict_games import predict_daily_games
 
@@ -32,8 +34,16 @@ class ReportFormatter:
         return f"{value * 100:.2f}%"
 
 
-def generate_daily_report(target_date: date = None, bankroll: float = DEFAULT_BANKROLL) -> Dict:
-    """Generate a daily betting report."""
+def generate_daily_report(target_date: date = None, bankroll: float = DEFAULT_BANKROLL,
+                          predictions: Optional[pd.DataFrame] = None,
+                          betting_recommendations: Optional[pd.DataFrame] = None) -> Dict:
+    """Generate a daily betting report.
+
+    Pass the day's ``predictions`` and ``betting_recommendations`` when they
+    already exist (as the daily pipeline does): the report then describes exactly
+    the bets that were logged, and odds are not fetched a second time. Without
+    them, predictions and bets are computed here.
+    """
     from stake.kelly_criterion import calculate_daily_bets
     
     if target_date is None:
@@ -41,8 +51,8 @@ def generate_daily_report(target_date: date = None, bankroll: float = DEFAULT_BA
     
     logger.info("Generating daily report for %s", target_date)
     
-    # Get daily games predictions
-    predictions = predict_daily_games(target_date)
+    if predictions is None:
+        predictions = predict_daily_games(target_date)
     total_games = len(predictions)
     
     # Initialize default values
@@ -53,7 +63,8 @@ def generate_daily_report(target_date: date = None, bankroll: float = DEFAULT_BA
     # Calculate betting recommendations if we have predictions
     if not predictions.empty:
         try:
-            betting_recommendations, simulation_results = calculate_daily_bets(predictions, bankroll)
+            if betting_recommendations is None:
+                betting_recommendations, _ = calculate_daily_bets(predictions, bankroll)
             recommended_bets = betting_recommendations['recommended_bet'].sum()
             total_stake = betting_recommendations['stake_amount'].sum()
             expected_value = betting_recommendations['expected_value'].sum()

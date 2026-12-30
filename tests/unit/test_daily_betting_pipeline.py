@@ -250,3 +250,29 @@ def test_trained_model_is_not_reported(pipeline, healthy):
     healthy['predict'].return_value = predictions
 
     assert pipeline.run_daily_pipeline(TARGET)['status'] == 'completed_successfully'
+
+
+def test_report_reuses_this_runs_predictions_and_bets(pipeline, healthy):
+    """One odds fetch per run: the report describes the bets that were logged."""
+    pipeline.run_daily_pipeline(TARGET)
+
+    assert healthy['predict'].call_count == 1
+    kwargs = healthy['report'].call_args.kwargs
+    assert kwargs['predictions'] is healthy['predict'].return_value
+    assert kwargs['betting_recommendations'] is healthy['bets'].return_value[0]
+
+
+def test_report_given_predictions_does_not_predict_or_resize():
+    from predict import daily_report
+
+    bets, _ = _bets()
+    with patch.object(daily_report, 'predict_daily_games') as predict, \
+            patch('stake.kelly_criterion.calculate_daily_bets') as size:
+        report = daily_report.generate_daily_report(TARGET, 1000, predictions=_predictions(),
+                                                    betting_recommendations=bets)
+
+    predict.assert_not_called()
+    size.assert_not_called()
+    assert report['total_games'] == 2
+    assert report['recommended_bets'] == 2
+    assert report['total_stake'] == 900.0 and report['expected_value'] == 190.0

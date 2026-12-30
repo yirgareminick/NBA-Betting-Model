@@ -174,10 +174,12 @@ class DailyBettingPipeline(AutomationBase):
             self.log_message(f"Bet logging failed: {e}", "ERROR")
             return {'bets_logged': 0, 'bet_logging_error': str(e)}
 
-    def generate_comprehensive_report(self, target_date: date, bankroll: float) -> dict:
-        """Generate comprehensive daily report."""
+    def generate_comprehensive_report(self, target_date: date, bankroll: float,
+                                      predictions=None, betting_recommendations=None) -> dict:
+        """Generate the daily report from this run's predictions and bets (no second odds fetch)."""
         try:
-            report = generate_daily_report(target_date, bankroll)
+            report = generate_daily_report(target_date, bankroll, predictions=predictions,
+                                           betting_recommendations=betting_recommendations)
             self.log_message("Report generated")
             return report
         except Exception as e:
@@ -309,7 +311,11 @@ class DailyBettingPipeline(AutomationBase):
 
                 # Step 4: Generate comprehensive report
                 step = 'report'
-                report = self.generate_comprehensive_report(target_date, bankroll)
+                report = self.generate_comprehensive_report(
+                    target_date, bankroll,
+                    predictions=prediction_results['predictions'],
+                    betting_recommendations=betting_results['betting_recommendations'],
+                )
                 pipeline_results['report'] = report
                 if isinstance(report, dict) and report.get('error'):
                     self._record_failure(pipeline_results, step, report['error'])
