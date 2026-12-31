@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS bet_log (
     profit REAL,
     closing_odds REAL,
     settled_at TEXT,
+    closing_odds_at TEXT,
     UNIQUE (game_id, team, model_version)
 )
 """
@@ -64,6 +65,10 @@ def _connect(db_path: Optional[Path]):
     connection = sqlite3.connect(path)
     try:
         connection.execute(_SCHEMA)
+        # Logs created before closing-odds snapshots existed lack this column.
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(bet_log)")}
+        if 'closing_odds_at' not in columns:
+            connection.execute("ALTER TABLE bet_log ADD COLUMN closing_odds_at TEXT")
         yield connection
         connection.commit()
     except Exception:
@@ -150,6 +155,48 @@ def record_recommendations(bets_df: pd.DataFrame, model_metadata: Optional[Dict]
     return written
 
 
+def _open_bets_for(connection, game) -> list:
+    """Unsettled bets on ``game``: by game id, else by date and (normalized) teams.
+
+    Rows are (id, team, home_team, away_team, odds_taken, stake).
+    """
+    columns = "SELECT id, team, home_team, away_team, odds_taken, stake FROM bet_log "
+    bets = connection.execute(columns + "WHERE game_id = ? AND won IS NULL", (str(game['game_id']),)).fetchall()
+    if not bets and all(pd.notna(game.get(c)) for c in ('game_date', 'home_team', 'away_team')):
+        same_day = connection.execute(
+            columns + "WHERE substr(game_date, 1, 10) = ? AND won IS NULL", (str(game['game_date'])[:10],)
+        ).fetchall()
+        matchup = (_team_code(game['home_team']), _team_code(game['away_team']))
+        bets = [bet for bet in same_day if (_team_code(bet[2]), _team_code(bet[3])) == matchup]
+    return bets
+
+
+def record_closing_odds(lines_df: pd.DataFrame, db_path: Optional[Path] = None, now=None) -> int:
+    """Save pre-game prices as each unsettled bet's closing odds. Returns bets updated.
+
+    ``lines_df`` has ``game_id``, ``game_date``, ``home_team``, ``away_team`` and
+    decimal ``home_odds`` / ``away_odds`` for games that have not started. Each
+    call overwrites the last, so the latest snapshot before tip-off is the close;
+    ``closing_odds_at`` says when it was taken.
+    """
+    if lines_df is None or lines_df.empty:
+        return 0
+    taken_at = (now or datetime.now(timezone.utc)).isoformat()
+    updated = 0
+    with _connect(db_path) as connection:
+        for _, line in lines_df.iterrows():
+            for bet_id, team, home_team, *_ in _open_bets_for(connection, line):
+                side = 'home_odds' if _team_code(team) == _team_code(home_team) else 'away_odds'
+                price = pd.to_numeric(line.get(side), errors='coerce')
+                if pd.isna(price) or price <= 1:
+                    continue
+                connection.execute("UPDATE bet_log SET closing_odds = ?, closing_odds_at = ? WHERE id = ?",
+                                   (float(price), taken_at, bet_id))
+                updated += 1
+    logger.info("Bet log: closing odds saved for %s bet(s)", updated)
+    return updated
+
+
 def settle_results(results_df: pd.DataFrame, db_path: Optional[Path] = None) -> int:
     """Fill in outcome, profit and closing odds for unsettled bets. Returns rows settled.
 
@@ -174,19 +221,7 @@ def settle_results(results_df: pd.DataFrame, db_path: Optional[Path] = None) -> 
                 continue
 
             winner = _team_code(winner)
-            bets = connection.execute(
-                "SELECT id, team, home_team, away_team, odds_taken, stake FROM bet_log "
-                "WHERE game_id = ? AND won IS NULL",
-                (game_id,),
-            ).fetchall()
-            if not bets and all(pd.notna(result.get(c)) for c in ('game_date', 'home_team', 'away_team')):
-                same_day = connection.execute(
-                    "SELECT id, team, home_team, away_team, odds_taken, stake FROM bet_log "
-                    "WHERE substr(game_date, 1, 10) = ? AND won IS NULL",
-                    (str(result['game_date'])[:10],),
-                ).fetchall()
-                matchup = (_team_code(result['home_team']), _team_code(result['away_team']))
-                bets = [bet for bet in same_day if (_team_code(bet[2]), _team_code(bet[3])) == matchup]
+            bets = _open_bets_for(connection, result)
             for bet_id, team, home_team, away_team, odds_taken, stake in bets:
                 team, home_team, away_team = _team_code(team), _team_code(home_team), _team_code(away_team)
                 if winner not in (home_team, away_team) and winner != team:
@@ -199,8 +234,10 @@ def settle_results(results_df: pd.DataFrame, db_path: Optional[Path] = None) -> 
                 closing_odds = pd.to_numeric(result.get(closing_column), errors='coerce')
                 closing_odds = float(closing_odds) if pd.notna(closing_odds) and closing_odds > 1 else None
 
+                # Keep a closing price saved before tip-off when results carry none.
                 connection.execute(
-                    "UPDATE bet_log SET won = ?, profit = ?, closing_odds = ?, settled_at = ? WHERE id = ?",
+                    "UPDATE bet_log SET won = ?, profit = ?, closing_odds = COALESCE(?, closing_odds), "
+                    "settled_at = ? WHERE id = ?",
                     (won, float(profit), closing_odds, settled_at, bet_id),
                 )
                 settled += 1
